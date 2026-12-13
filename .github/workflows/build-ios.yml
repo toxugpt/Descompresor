@@ -1,0 +1,69 @@
+
+name: Build iOS IPA
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-ios:
+    runs-on: macos-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Descargar proyecto
+        uses: actions/checkout@v4
+
+      - name: Configurar Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Instalar dependencias
+        run: npm ci
+
+      - name: Generar proyecto iOS
+        run: npx expo prebuild --platform ios --non-interactive
+
+      - name: Instalar CocoaPods
+        run: |
+          cd ios
+          pod install
+
+      - name: Compilar iOS sin firma
+        run: |
+          WORKSPACE=$(find ios -maxdepth 1 -name "*.xcworkspace" | head -n 1)
+          SCHEME=$(basename "$WORKSPACE" .xcworkspace)
+
+          xcodebuild \
+            -workspace "$WORKSPACE" \
+            -scheme "$SCHEME" \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            build
+
+      - name: Generar archivo IPA
+        run: |
+          mkdir -p Payload
+
+          APP_PATH=$(find build/Build/Products/Release-iphoneos \
+            -maxdepth 1 -name "*.app" -type d | head -n 1)
+
+          test -n "$APP_PATH"
+          cp -R "$APP_PATH" Payload/
+
+          zip -qry Descompresor.ipa Payload
+
+      - name: Subir archivo IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: Descompresor-iOS
+          path: Descompresor.ipa
+          retention-days: 7
