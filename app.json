@@ -5,19 +5,21 @@
     "version": "1.0.0",
     "plugins": [
       "expo-sharing",
-      "expo-build-properties",
-      {
-    "ios": {
-      "deploymentTarget": "16.4"
-    }
-  }
+      [
+        "expo-build-properties",
+        {
+          "ios": {
+            "deploymentTarget": "16.4"
+          }
+        }
+      ]
     ],
     "android": {
       "package": "com.toxugptprompt.Descompresor"
     },
     "ios": {
       "bundleIdentifier": "com.toxugptprompt.Descompresor",
-      "deploymentTarget": "16.0"
+      "deploymentTarget": "16.4"
     },
     "extra": {
       "eas": {
