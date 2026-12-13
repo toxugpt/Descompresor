@@ -1,0 +1,23 @@
+{
+  "expo": {
+    "name": "Descompresor",
+    "slug": "Descompresor",
+    "version": "1.0.0",
+    "plugins": [
+      "expo-sharing"
+    ],
+    "android": {
+      "package": "com.toxugptprompt.Descompresor"
+    },
+    "ios": {
+      "bundleIdentifier": "com.toxugptprompt.Descompresor",
+      "deploymentTarget": "16.0"
+    },
+    "extra": {
+      "eas": {
+        "projectId": "6396760b-3684-4917-b4de-2bc86e9f0151"
+      }
+    },
+    "owner": "toxugptprompt"
+  }
+}
