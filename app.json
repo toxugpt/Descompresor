@@ -4,7 +4,13 @@
     "slug": "Descompresor",
     "version": "1.0.0",
     "plugins": [
-      "expo-sharing"
+      "expo-sharing",
+      "expo-build-properties",
+      {
+    "ios": {
+      "deploymentTarget": "16.4"
+    }
+  }
     ],
     "android": {
       "package": "com.toxugptprompt.Descompresor"

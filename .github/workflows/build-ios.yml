@@ -25,7 +25,9 @@ jobs:
         run: npm ci
 
       - name: Generar proyecto iOS
-        run: npx expo prebuild --platform ios --non-interactive
+        env:
+         CI: "1"
+        run: npx expo prebuild --platform ios --clean --no-install
 
       - name: Instalar CocoaPods
         run: |
