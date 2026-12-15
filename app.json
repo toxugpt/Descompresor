@@ -6,6 +6,13 @@
     "plugins": [
       "expo-sharing",
       [
+        "expo-file-system",
+        {
+          "enableFileSharing": true,
+          "supportsOpeningDocumentsInPlace": true
+        }
+      ],
+      [
         "expo-build-properties",
         {
           "ios": {

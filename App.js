@@ -6,6 +6,7 @@ import { useState } from 'react';
 import { SafeAreaProvider, SafeAreaView } from 'react-native-safe-area-context';
 import {
   ActivityIndicator,
+  Platform,
   Pressable,
   ScrollView,
   StyleSheet,
@@ -19,6 +20,14 @@ import {
   Zip,
   ZipDeflate,
 } from 'fflate';
+import extractionUtils from './extractionUtils';
+
+const {
+  getArchiveExtension,
+  getSafeFolderName,
+  sanitizeZipEntryName,
+  verifyExtractionDirectory,
+} = extractionUtils;
 
 const MODES = {
   compress: {
@@ -46,12 +55,6 @@ function getErrorMessage(error) {
   }
 
   return 'No se pudo completar la operación. Inténtalo de nuevo.';
-}
-
-/** @param {string} name */
-function getArchiveExtension(name) {
-  const match = name.match(/\.([^.]+)$/);
-  return match ? match[1].toLowerCase() : '';
 }
 
 function yieldToUI() {
@@ -134,6 +137,7 @@ export default function App() {
         sourceFiles.reduce((sum, file) => sum + file.size, 0)
       );
       let processedBytes = 0;
+      /** @type {Uint8Array[]} */
       const archiveChunks = [];
       let archiveSize = 0;
       const archive = new Zip((error, chunk) => {
@@ -203,6 +207,8 @@ export default function App() {
   }
 
   async function extractArchive() {
+    let extractionStartedAt = Date.now();
+    let selectedArchiveName = '';
     try {
       setBusy(true);
       setProgress(0);
@@ -232,7 +238,16 @@ export default function App() {
       }
 
       const asset = result.assets[0];
+      selectedArchiveName = asset.name;
       const extension = getArchiveExtension(asset.name);
+      const safeFolderName = getSafeFolderName(asset.name);
+      const outputDirectory = new Directory(Paths.document, safeFolderName);
+      extractionStartedAt = Date.now();
+      console.info('[Descompresor] Inicio de extracción', {
+        archive: asset.name,
+        format: extension,
+        outputUri: outputDirectory.uri,
+      });
       if (['rar', 'cbr'].includes(extension)) {
         setStatus({
           type: 'working',
@@ -243,10 +258,9 @@ export default function App() {
         setIndeterminateProgress(true);
         setProgressLabel('El motor nativo está extrayendo los archivos');
 
-        const archiveBaseName = asset.name.replace(/\.[^.]+$/, '') || asset.name;
-        const safeFolderName = archiveBaseName.replace(/[\\/:*?"<>|]/g, '_');
-        const outputDirectory = new Directory(Paths.document, safeFolderName);
-        const nativePath = (uri) => decodeURIComponent(uri.replace(/^file:\/\//, ''));
+        /** @param {string} uri */
+        const nativePath = (uri) =>
+          decodeURIComponent(uri.replace(/^file:\/\//, ''));
         let unarchive;
         try {
           ({ unarchive } = await import('react-native-unarchive'));
@@ -259,6 +273,15 @@ export default function App() {
           nativePath(asset.uri),
           nativePath(outputDirectory.uri)
         );
+        const extractedCount = verifyExtractionDirectory(
+          outputDirectory,
+          Directory
+        );
+        if (extracted.files.length !== extractedCount) {
+          throw new Error(
+            `La extracción declaró ${extracted.files.length} archivos, pero se encontraron ${extractedCount}.`
+          );
+        }
 
         setProgress(1);
         setIndeterminateProgress(false);
@@ -266,8 +289,14 @@ export default function App() {
         setStatus({
           type: 'success',
           title: 'Archivo extraído',
-          detail: `${extracted.files.length} archivo${extracted.files.length === 1 ? '' : 's'} extraído${extracted.files.length === 1 ? '' : 's'} en la carpeta ${safeFolderName}.`,
+          detail: `${extractedCount} archivo${extractedCount === 1 ? '' : 's'} extraído${extractedCount === 1 ? '' : 's'} en ${getExtractionLocation(safeFolderName)}.`,
           outputUri: null,
+        });
+        console.info('[Descompresor] Extracción completada', {
+          archive: asset.name,
+          durationMs: Date.now() - extractionStartedAt,
+          extractedCount,
+          outputUri: outputDirectory.uri,
         });
         return;
       }
@@ -284,19 +313,13 @@ export default function App() {
 
       const contents = await new File(asset.uri).bytes();
       const archiveSize = Math.max(1, contents.length);
-      const archiveBaseName = asset.name.replace(/\.[^.]+$/, '') || asset.name;
-      const safeFolderName = archiveBaseName.replace(/[\\/:*?"<>|]/g, '_');
-      const outputDirectory = new Directory(Paths.document, safeFolderName);
       outputDirectory.create({ intermediates: true, idempotent: true });
-      let extractedCount = 0;
+      let writtenCount = 0;
+      /** @type {Promise<void>[]} */
       const pendingWrites = [];
       let extractionError = null;
       const unzipper = new Unzip((zipEntry) => {
-        const safeName = zipEntry.name
-          .replace(/\\/g, '/')
-          .split('/')
-          .filter((part) => part && part !== '.' && part !== '..')
-          .join('/');
+        const safeName = sanitizeZipEntryName(zipEntry.name);
         if (!safeName || zipEntry.name.endsWith('/')) return;
         const outputFile = new File(outputDirectory, safeName);
         outputFile.create({ intermediates: true, overwrite: true });
@@ -313,7 +336,7 @@ export default function App() {
           if (final) {
             writeChain = writeChain.then(() => {
               handle.close();
-              extractedCount += 1;
+              writtenCount += 1;
             });
             pendingWrites.push(writeChain);
           }
@@ -332,16 +355,36 @@ export default function App() {
       }
       await Promise.all(pendingWrites);
       if (extractionError) throw extractionError;
+      const extractedCount = verifyExtractionDirectory(
+        outputDirectory,
+        Directory
+      );
+      if (writtenCount !== extractedCount) {
+        throw new Error(
+          `Se escribieron ${writtenCount} archivos, pero se encontraron ${extractedCount}.`
+        );
+      }
 
       setStatus({
         type: 'success',
         title: 'Archivo extraído',
-        detail: `${extractedCount} archivo${extractedCount === 1 ? '' : 's'} extraído${extractedCount === 1 ? '' : 's'} en la carpeta ${safeFolderName}.`,
+        detail: `${extractedCount} archivo${extractedCount === 1 ? '' : 's'} extraído${extractedCount === 1 ? '' : 's'} en ${getExtractionLocation(safeFolderName)}.`,
         outputUri: null,
       });
       setProgress(1);
       setProgressLabel(`Extracción completada en ${safeFolderName}`);
+      console.info('[Descompresor] Extracción completada', {
+        archive: asset.name,
+        durationMs: Date.now() - extractionStartedAt,
+        extractedCount,
+        outputUri: outputDirectory.uri,
+      });
     } catch (error) {
+      console.error('[Descompresor] Extracción fallida', {
+        archive: selectedArchiveName,
+        durationMs: Date.now() - extractionStartedAt,
+        error: getErrorMessage(error),
+      });
       setStatus({
         type: 'error',
         title: 'No se pudo extraer',
@@ -350,6 +393,13 @@ export default function App() {
       });
     } finally {
       setBusy(false);
+    }
+
+    /** @param {string} folderName */
+    function getExtractionLocation(folderName) {
+      return Platform.OS === 'ios'
+        ? `Archivos > En mi iPhone > Descompresor > ${folderName}`
+        : `Documentos/${folderName}`;
     }
   }
 
