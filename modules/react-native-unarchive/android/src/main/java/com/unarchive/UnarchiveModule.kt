@@ -7,6 +7,8 @@ import net.sf.sevenzipjbinding.ArchiveFormat
 import net.sf.sevenzipjbinding.ExtractAskMode
 import net.sf.sevenzipjbinding.ExtractOperationResult
 import net.sf.sevenzipjbinding.IArchiveExtractCallback
+import net.sf.sevenzipjbinding.IArchiveOpenCallback
+import net.sf.sevenzipjbinding.ICryptoGetTextPassword
 import net.sf.sevenzipjbinding.ISequentialOutStream
 import net.sf.sevenzipjbinding.PropID
 import net.sf.sevenzipjbinding.SevenZip
@@ -46,14 +48,15 @@ class UnarchiveModule(private val context: ReactApplicationContext) : NativeUnar
     if (cancelled.get()) throw SevenZipException("Extracción cancelada.")
   }
 
-  override fun unarchive(archivePath: String, outputPath: String, maximumBytes: Double, promise: Promise) {
+  override fun unarchive(archivePath: String, outputPath: String, maximumBytes: Double, password: String, promise: Promise) {
     if (!active.compareAndSet(false, true)) {
       promise.reject("RAR_BUSY", "Ya hay una extracción RAR en curso.")
       return
     }
     cancelled.set(false)
     executor.execute {
-      try {
+      val result = try {
+        require(password.length <= 127 && '\u0000' !in password) { "La contraseña contiene caracteres no admitidos o es demasiado larga." }
         val cache = context.cacheDir.canonicalFile
         val archive = File(archivePath).canonicalFile
         val output = File(outputPath).canonicalFile
@@ -66,18 +69,29 @@ class UnarchiveModule(private val context: ReactApplicationContext) : NativeUnar
           output.name == "resultado" && maximumBytes in 1.0..MAX_BYTES.toDouble() && output.mkdir()) {
           "No se pudo reservar una carpeta temporal para el RAR."
         }
-        val count = extract(archive, output, maximumBytes.toLong())
-        promise.resolve(count)
+        Result.success(extract(archive, output, maximumBytes.toLong(), password))
       } catch (error: Exception) {
-        promise.reject("RAR_ERROR", error.message ?: "No se pudo extraer el archivo RAR.", error)
+        Result.failure(error)
       } finally {
         active.set(false)
       }
+      result.fold(
+        onSuccess = { promise.resolve(it) },
+        onFailure = { error ->
+          if (error is RarPasswordException) promise.reject(error.code, error.message)
+          else promise.reject("RAR_ERROR", error.message ?: "No se pudo extraer el archivo RAR.", error)
+        }
+      )
     }
   }
 
   private data class PathRecord(val path: String, val directory: Boolean, val explicit: Boolean)
-  private data class OutputFile(val destination: File, val size: Long)
+  private data class OutputFile(val destination: File, val size: Long, val encrypted: Boolean)
+
+  private class RarPasswordException(required: Boolean) : Exception() {
+    override val message = if (required) "El RAR necesita una contraseña." else "La contraseña del RAR es incorrecta."
+    val code = if (required) "RAR_PASSWORD_REQUIRED" else "RAR_WRONG_PASSWORD"
+  }
 
   private fun resolvePath(root: File, name: String, directory: Boolean, paths: MutableMap<String, PathRecord>): File {
     var path = name.replace('\\', '/')
@@ -107,7 +121,7 @@ class UnarchiveModule(private val context: ReactApplicationContext) : NativeUnar
     return destination
   }
 
-  private fun extract(source: File, output: File, limit: Long): Int {
+  private fun extract(source: File, output: File, limit: Long, password: String): Int {
     RandomAccessFile(source, "r").use { file ->
       val signature = ByteArray(8).also(file::readFully)
       val prefix = byteArrayOf(0x52, 0x61, 0x72, 0x21, 0x1a, 0x07)
@@ -118,7 +132,23 @@ class UnarchiveModule(private val context: ReactApplicationContext) : NativeUnar
         else -> error("El contenido no es un archivo RAR.")
       }
       file.seek(0)
-      val archive = SevenZip.openInArchive(format, RandomAccessFileInStream(file))
+      var openingAskedForPassword = false
+      val archive = try {
+        SevenZip.openInArchive(format, RandomAccessFileInStream(file),
+          object : IArchiveOpenCallback, ICryptoGetTextPassword {
+            override fun setTotal(files: Long?, bytes: Long?) = Unit
+            override fun setCompleted(files: Long?, bytes: Long?) = ensureActive()
+            override fun cryptoGetTextPassword(): String {
+              ensureActive()
+              openingAskedForPassword = true
+              if (password.isEmpty()) throw SevenZipException("El RAR necesita una contraseña.")
+              return password
+            }
+          })
+      } catch (error: SevenZipException) {
+        if (openingAskedForPassword && !cancelled.get()) throw RarPasswordException(password.isEmpty())
+        throw error
+      }
       try {
         val entries = archive.numberOfItems
         require(entries in 0..MAX_ENTRIES) { "El RAR contiene demasiadas entradas." }
@@ -133,10 +163,11 @@ class UnarchiveModule(private val context: ReactApplicationContext) : NativeUnar
           require(dictionary == null || dictionary in 0..MAX_DICTIONARY) { "El diccionario del RAR es demasiado grande." }
           val type = ((archive.getProperty(index, PropID.POSIX_ATTRIB) as? Number)?.toInt() ?: 0) and 0xF000
           require((type == 0 || type == if (directory) 0x4000 else 0x8000) &&
-            archive.getProperty(index, PropID.ENCRYPTED) != true &&
             listOf(PropID.SYM_LINK, PropID.HARD_LINK, PropID.COPY_LINK).none {
               (archive.getProperty(index, it) as? String)?.isNotEmpty() == true
-            }) { "El RAR contiene enlaces o entradas cifradas." }
+            }) { "El RAR contiene enlaces o archivos especiales." }
+          val encrypted = archive.getProperty(index, PropID.ENCRYPTED) == true
+          if (encrypted && password.isEmpty()) throw RarPasswordException(required = true)
           val destination = resolvePath(output, name, directory, paths)
           if (directory) {
             require(destination.mkdirs() || destination.isDirectory) { "No se pudo crear una carpeta del RAR." }
@@ -145,7 +176,7 @@ class UnarchiveModule(private val context: ReactApplicationContext) : NativeUnar
               ?: error("El RAR contiene una entrada sin tamaño.")
             require(size in 0..(limit - declared)) { "La extracción supera el límite de espacio disponible." }
             declared += size
-            files[index] = OutputFile(destination, size)
+            files[index] = OutputFile(destination, size, encrypted)
           }
         }
         if (files.isEmpty()) return 0
@@ -154,8 +185,19 @@ class UnarchiveModule(private val context: ReactApplicationContext) : NativeUnar
         var written = 0L
         var expected: Long? = null
         var stream: FileOutputStream? = null
+        var encrypted = false
+        var passwordRejected = false
         try {
-          archive.extract(files.keys.toIntArray(), false, object : IArchiveExtractCallback {
+          archive.extract(files.keys.toIntArray(), false, object : IArchiveExtractCallback, ICryptoGetTextPassword {
+            override fun cryptoGetTextPassword(): String {
+              ensureActive()
+              if (password.isEmpty()) {
+                passwordRejected = true
+                throw SevenZipException("El RAR necesita una contraseña.")
+              }
+              return password
+            }
+
             override fun setTotal(total: Long) = Unit
             override fun setCompleted(complete: Long) = ensureActive()
             override fun prepareOperation(mode: ExtractAskMode) = Unit
@@ -170,6 +212,7 @@ class UnarchiveModule(private val context: ReactApplicationContext) : NativeUnar
               val outputStream = FileOutputStream(entry.destination)
               stream = outputStream
               expected = entry.size
+              encrypted = entry.encrypted
               written = 0
               return ISequentialOutStream { data ->
                 ensureActive()
@@ -189,12 +232,20 @@ class UnarchiveModule(private val context: ReactApplicationContext) : NativeUnar
               stream?.close()
               stream = null
               expected = null
+              if (result == ExtractOperationResult.WRONG_PASSWORD ||
+                (encrypted && (result == ExtractOperationResult.CRCERROR || result == ExtractOperationResult.DATAERROR))) {
+                passwordRejected = true
+                throw SevenZipException("La contraseña del RAR es incorrecta.")
+              }
               if (result != ExtractOperationResult.OK || (size != null && written != size)) {
                 throw SevenZipException("Una entrada RAR está dañada o incompleta.")
               }
               if (size != null) processed++
             }
           })
+        } catch (error: SevenZipException) {
+          if (passwordRejected && !cancelled.get()) throw RarPasswordException(password.isEmpty())
+          throw error
         } finally {
           stream?.close()
         }

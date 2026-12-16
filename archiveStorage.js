@@ -168,8 +168,8 @@ function nativePath(uri) {
   return decodeURIComponent(uri.slice('file://'.length));
 }
 
-/** @param {File} source @param {Directory} result @param {number} limit @param {AbortSignal} signal */
-async function extractRarToDirectory(source, result, limit, signal) {
+/** @param {File} source @param {Directory} result @param {number} limit @param {AbortSignal} signal @param {string} password */
+async function extractRarToDirectory(source, result, limit, signal, password) {
   /** @type {typeof import('react-native-unarchive')} */
   let native;
   try {
@@ -181,7 +181,7 @@ async function extractRarToDirectory(source, result, limit, signal) {
   const cancel = () => { void native.cancelUnarchive().catch(() => undefined); };
   signal.addEventListener('abort', cancel, { once: true });
   try {
-    return await native.unarchive(nativePath(source.uri), nativePath(result.uri), limit);
+    return await native.unarchive(nativePath(source.uri), nativePath(result.uri), limit, password);
   } finally {
     signal.removeEventListener('abort', cancel);
   }
@@ -192,8 +192,9 @@ async function extractRarToDirectory(source, result, limit, signal) {
  * @param {'zip' | 'rar'} format
  * @param {AbortSignal} signal
  * @param {(written: number) => void} onProgress
+ * @param {string} [password]
  */
-export async function extractSelectedArchive(asset, format, signal, onProgress) {
+export async function extractSelectedArchive(asset, format, signal, onProgress, password = '') {
   const source = new File(asset.uri);
   if (!source.exists || source.size <= 0) throw new Error('El archivo está vacío o no se puede leer.');
   checkSize(source.size, MAX_INPUT_BYTES, 'El archivo supera 512 MB.');
@@ -203,7 +204,7 @@ export async function extractSelectedArchive(asset, format, signal, onProgress) 
     const result = new Directory(directory, 'resultado');
     const count = format === 'zip'
       ? await extractZipToDirectory(source, result, limit, signal, onProgress)
-      : await extractRarToDirectory(source, result, limit, signal);
+      : await extractRarToDirectory(source, result, limit, signal, password);
     signal.throwIfAborted();
     const destination = new Directory(Paths.document, `${getSafeFolderName(asset.name)}-${id}`);
     await result.move(destination, { overwrite: false });

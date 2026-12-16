@@ -1,16 +1,18 @@
 import { StatusBar } from 'expo-status-bar';
 import * as DocumentPicker from 'expo-document-picker';
-
 import * as Sharing from 'expo-sharing';
 import { useRef, useState } from 'react';
 import { SafeAreaProvider, SafeAreaView } from 'react-native-safe-area-context';
 import {
   ActivityIndicator,
+  KeyboardAvoidingView,
+  Modal,
   Platform,
   Pressable,
   ScrollView,
   StyleSheet,
   Text,
+  TextInput,
   View,
 } from 'react-native';
 import {
@@ -68,6 +70,9 @@ export default function App() {
     /** @type {{uri: string, directory?: import('expo-file-system').Directory}|null} */ (null)
   );
   const operation = useRef(/** @type {AbortController|null} */ (null));
+  const [passwordPrompt, setPasswordPrompt] = useState(/** @type {string|null} */ (null));
+  const [passwordInput, setPasswordInput] = useState('');
+  const passwordResponse = useRef(/** @type {((password: string|null) => void)|null} */ (null));
   const currentMode = MODES[mode];
 
   /** @param {'compress'|'extract'} nextMode */
@@ -82,6 +87,53 @@ export default function App() {
   function cancelOperation() {
     setCancelRequested(true);
     operation.current?.abort();
+  }
+
+  /** @param {string} message */
+  function requestPassword(message) {
+    return new Promise((resolve) => {
+      passwordResponse.current = resolve;
+      setPasswordInput('');
+      setPasswordPrompt(message);
+    });
+  }
+
+  /** @param {string|null} password */
+  function closePasswordPrompt(password) {
+    const resolve = passwordResponse.current;
+    if (!resolve) return;
+    passwordResponse.current = null;
+    setPasswordInput('');
+    setPasswordPrompt(null);
+    resolve(password);
+  }
+
+  /**
+   * @param {import('expo-document-picker').DocumentPickerAsset} asset
+   * @param {'zip'|'rar'} format
+   * @param {AbortController} controller
+   * @param {(written: number) => void} onProgress
+   */
+  async function extractWithPassword(asset, format, controller, onProgress) {
+    let password = '';
+    for (;;) {
+      try {
+        return await extractSelectedArchive(asset, format, controller.signal, onProgress, password);
+      } catch (error) {
+        controller.signal.throwIfAborted();
+        const code = error?.code;
+        if (format !== 'rar' || (code !== 'RAR_PASSWORD_REQUIRED' && code !== 'RAR_WRONG_PASSWORD')) {
+          throw error;
+        }
+        password = await requestPassword(code === 'RAR_WRONG_PASSWORD'
+          ? 'La contraseña es incorrecta. Inténtalo de nuevo.'
+          : 'Introduce la contraseña para extraer este RAR.');
+        if (password === null) {
+          controller.abort();
+          controller.signal.throwIfAborted();
+        }
+      }
+    }
   }
 
   async function startOperation() {
@@ -130,7 +182,7 @@ export default function App() {
         }
         setStatus({ type: 'working', title: 'Extrayendo archivos', detail: asset.name });
         let reportedMB = 0;
-        const { directory, count } = await extractSelectedArchive(asset, format, controller.signal, (written) => {
+        const { directory, count } = await extractWithPassword(asset, format, controller, (written) => {
           const mb = Math.floor(written / (1024 * 1024));
           if (mb > reportedMB) {
             reportedMB = mb;
@@ -204,6 +256,54 @@ export default function App() {
     <SafeAreaProvider>
       <SafeAreaView style={styles.safeArea}>
         <StatusBar style="dark" />
+        {passwordPrompt !== null && (
+          <Modal
+            visible
+            transparent
+            animationType="none"
+            onRequestClose={() => closePasswordPrompt(null)}
+          >
+            <KeyboardAvoidingView
+              behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+              style={styles.passwordBackdrop}
+            >
+              <View style={[styles.statusCard, styles.passwordCard]} accessibilityViewIsModal>
+                <Text accessibilityRole="header" style={styles.statusTitle}>Contraseña del RAR</Text>
+                <Text style={styles.statusDetail} accessibilityLiveRegion="polite">{passwordPrompt}</Text>
+                <TextInput
+                  accessibilityLabel="Contraseña del RAR"
+                  autoFocus
+                  secureTextEntry
+                  autoComplete="off"
+                  autoCapitalize="none"
+                  autoCorrect={false}
+                  textContentType="none"
+                  maxLength={127}
+                  returnKeyType="go"
+                  value={passwordInput}
+                  onChangeText={setPasswordInput}
+                  onSubmitEditing={() => passwordInput && closePasswordPrompt(passwordInput)}
+                  style={styles.passwordInput}
+                />
+                <Pressable
+                  accessibilityRole="button"
+                  disabled={!passwordInput}
+                  onPress={() => closePasswordPrompt(passwordInput)}
+                  style={[styles.shareButton, !passwordInput && styles.buttonDisabled]}
+                >
+                  <Text style={styles.shareButtonText}>Extraer</Text>
+                </Pressable>
+                <Pressable
+                  accessibilityRole="button"
+                  onPress={() => closePasswordPrompt(null)}
+                  style={styles.passwordCancel}
+                >
+                  <Text style={styles.primaryButtonText}>Cancelar</Text>
+                </Pressable>
+              </View>
+            </KeyboardAvoidingView>
+          </Modal>
+        )}
         <ScrollView
           contentContainerStyle={styles.content}
           keyboardShouldPersistTaps="handled"
@@ -475,6 +575,31 @@ const styles = StyleSheet.create({
   },
   buttonDisabled: {
     opacity: 0.65,
+  },
+  passwordBackdrop: {
+    flex: 1,
+    justifyContent: 'center',
+    paddingHorizontal: 24,
+    backgroundColor: '#0008',
+  },
+  passwordCard: {
+    backgroundColor: '#fff',
+  },
+  passwordInput: {
+    color: '#000',
+    fontSize: 16,
+    minHeight: 48,
+    marginTop: 16,
+    paddingHorizontal: 12,
+    borderWidth: 1,
+    borderColor: '#777',
+    borderRadius: 8,
+  },
+  passwordCancel: {
+    minHeight: 44,
+    alignItems: 'center',
+    justifyContent: 'center',
+    marginTop: 8,
   },
   statusCard: {
     borderColor: '#ddd',
