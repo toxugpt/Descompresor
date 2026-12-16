@@ -23,13 +23,22 @@
             "deploymentTarget": "16.4"
           }
         }
-      ]
+      ],
+      "expo-video"
     ],
     "android": {
       "package": "com.toxugptprompt.Descompresor"
     },
     "ios": {
-      "bundleIdentifier": "com.toxugptprompt.Descompresor"
+      "bundleIdentifier": "com.toxugptprompt.Descompresor",
+      "infoPlist": {
+        "BGTaskSchedulerPermittedIdentifiers": [
+          "com.toxugptprompt.Descompresor.extraccion.*"
+        ],
+        "UIBackgroundModes": [
+          "processing"
+        ]
+      }
     },
     "extra": {
       "eas": {

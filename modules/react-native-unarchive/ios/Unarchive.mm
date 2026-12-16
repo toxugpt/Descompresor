@@ -1,4 +1,6 @@
 #import "Unarchive.h"
+#import <BackgroundTasks/BackgroundTasks.h>
+#import <UIKit/UIKit.h>
 #import <UnrarKit/UnrarKit.h>
 
 #include <atomic>
@@ -18,8 +20,12 @@ constexpr unsigned MaxEntries = 4096;
 
 struct ExtractState {
   std::atomic_bool *cancelled;
+  std::atomic_bool *expired;
+  std::atomic<uint64_t> *progress;
+  std::atomic<unsigned> *completed;
   uint64_t limit;
   NSData *password;
+  void (^setEntryName)(NSString *) = nil;
   bool askedForPassword = false;
   bool passwordError = false;
   bool writeFailed = false;
@@ -31,7 +37,7 @@ struct ExtractState {
 
 int CALLBACK receiveRarData(UINT message, LPARAM userData, LPARAM data, LPARAM length) {
   auto &state = *reinterpret_cast<ExtractState *>(userData);
-  if (state.cancelled->load()) return -1;
+  if (state.cancelled->load() || state.expired->load()) return -1;
   if (message == UCM_NEEDPASSWORDW || message == UCM_NEEDPASSWORD) {
     state.askedForPassword = true;
     if (message != UCM_NEEDPASSWORDW || !state.password.length || length <= 0 ||
@@ -61,6 +67,7 @@ int CALLBACK receiveRarData(UINT message, LPARAM userData, LPARAM data, LPARAM l
   }
   state.written += size;
   state.total += size;
+  state.progress->store(state.total);
   return 0;
 }
 
@@ -110,14 +117,15 @@ NSString *destinationForEntry(NSString *root, NSString *name, BOOL directory,
   return [resolved hasPrefix:[root stringByAppendingString:@"/"]] ? destination : nil;
 }
 
-NSNumber *extractRar(NSString *source, NSString *output, ExtractState &state, NSString **message) {
+NSNumber *processRar(NSString *source, NSString *output, NSString *visible, NSInteger selected,
+                     NSMutableArray *listing, ExtractState &state, NSString **message) {
   NSMutableData *archiveName = [[source dataUsingEncoding:NSUTF8StringEncoding] mutableCopy];
   // The UnRAR API takes a mutable, null-terminated filename.
   const char terminator = 0;
   [archiveName appendBytes:&terminator length:1];
   RAROpenArchiveDataEx options = {};
   options.ArcName = static_cast<char *>(archiveName.mutableBytes);
-  options.OpenMode = RAR_OM_EXTRACT;
+  options.OpenMode = listing ? RAR_OM_LIST : RAR_OM_EXTRACT;
   options.Callback = receiveRarData;
   options.UserData = reinterpret_cast<LPARAM>(&state);
   auto archive = RAROpenArchiveEx(&options);
@@ -133,12 +141,16 @@ NSNumber *extractRar(NSString *source, NSString *output, ExtractState &state, NS
   auto paths = [NSMutableDictionary<NSString *, NSArray *> dictionary];
   unsigned entries = 0;
   unsigned files = 0;
-  while (!state.cancelled->load()) {
+  while (!state.cancelled->load() && !state.expired->load()) {
     @autoreleasepool {
       RARHeaderDataEx header = {};
       int result = RARReadHeaderEx(archive, &header);
       if (result == ERAR_END_ARCHIVE) {
         RARCloseArchive(archive);
+        if (selected >= 0 && files != 1) {
+          *message = @"No se encontró el archivo en el RAR.";
+          return nil;
+        }
         return @(files);
       }
       if (result != ERAR_SUCCESS || ++entries > MaxEntries) {
@@ -148,10 +160,6 @@ NSNumber *extractRar(NSString *source, NSString *output, ExtractState &state, NS
       }
       BOOL directory = (header.Flags & RHDF_DIRECTORY) != 0;
       BOOL encrypted = (header.Flags & RHDF_ENCRYPTED) != 0;
-      if (encrypted && !state.password.length) {
-        state.passwordError = true;
-        break;
-      }
       // RAR4 may record a Unix link as a file mode rather than a redirection.
       unsigned type = header.HostOS == 3 ? header.FileAttr & 0170000 : 0;
       if ((header.Flags & (RHDF_SPLITBEFORE | RHDF_SPLITAFTER)) ||
@@ -165,18 +173,48 @@ NSNumber *extractRar(NSString *source, NSString *output, ExtractState &state, NS
         *message = @"El RAR contiene rutas no admitidas o duplicadas.";
         break;
       }
-      NSString *parent = directory ? destination : [destination stringByDeletingLastPathComponent];
+      uint64_t size = (static_cast<uint64_t>(header.UnpSizeHigh) << 32) | header.UnpSize;
+      NSString *relative = [destination substringFromIndex:output.length + 1];
+      if (listing) {
+        if (!directory && size > MaxJSInteger) {
+          *message = @"Una entrada del RAR tiene un tamaño inválido.";
+          break;
+        }
+        [listing addObject:@{@"id": @(entries - 1), @"name": relative, @"directory": @(directory),
+                             @"size": @(directory ? 0 : size), @"encrypted": @(encrypted)}];
+      }
+      if (listing || (selected >= 0 && selected != entries - 1)) {
+        int skipped = RARProcessFile(archive, RAR_SKIP, nullptr, nullptr);
+        if (skipped == ERAR_SUCCESS) continue;
+        state.passwordError = skipped == ERAR_BAD_PASSWORD || skipped == ERAR_MISSING_PASSWORD;
+        *message = @"No se pudo leer el índice del RAR.";
+        break;
+      }
+      if (encrypted && !state.password.length) {
+        state.passwordError = true;
+        break;
+      }
+      if (state.setEntryName) state.setEntryName(relative);
+      NSString *published = visible ? [visible stringByAppendingPathComponent:relative] : nil;
+      if (published && ![[published stringByResolvingSymlinksInPath] isEqualToString:published]) {
+        *message = @"La carpeta visible contiene una ruta no admitida.";
+        break;
+      }
+      NSString *parent = directory ? (published ?: destination) : [destination stringByDeletingLastPathComponent];
       if (![manager createDirectoryAtPath:parent withIntermediateDirectories:YES attributes:nil error:nullptr]) {
         *message = @"No se pudo crear una carpeta del RAR.";
         break;
       }
       if (directory) {
-        if (RARProcessFile(archive, RAR_SKIP, nullptr, nullptr) == ERAR_SUCCESS) continue;
+        if (RARProcessFile(archive, RAR_SKIP, nullptr, nullptr) == ERAR_SUCCESS) {
+          state.completed->fetch_add(1);
+          continue;
+        }
         *message = @"El RAR contiene una carpeta dañada.";
         break;
       }
 
-      state.expected = (static_cast<uint64_t>(header.UnpSizeHigh) << 32) | header.UnpSize;
+      state.expected = size;
       state.written = 0;
       if (state.expected > state.limit - state.total) {
         *message = @"La extracción supera el límite de espacio disponible.";
@@ -197,7 +235,14 @@ NSNumber *extractRar(NSString *source, NSString *output, ExtractState &state, NS
         *message = @"Una entrada RAR está dañada, incompleta o excede el límite.";
         break;
       }
+      if (published && (![manager createDirectoryAtPath:[published stringByDeletingLastPathComponent]
+                                                       withIntermediateDirectories:YES attributes:nil error:nullptr] ||
+                        ![manager moveItemAtPath:destination toPath:published error:nullptr])) {
+        *message = @"No se pudo publicar el archivo verificado.";
+        break;
+      }
       files++;
+      state.completed->fetch_add(1);
     }
   }
   RARCloseArchive(archive);
@@ -206,9 +251,20 @@ NSNumber *extractRar(NSString *source, NSString *output, ExtractState &state, NS
 
 } // namespace
 
+@interface Unarchive ()
+@property (atomic, copy) NSString *currentEntryName;
+@end
+
 @implementation Unarchive {
   std::atomic_bool _active;
   std::atomic_bool _cancelled;
+  std::atomic_bool _expired;
+  std::atomic<uint64_t> _progress;
+  std::atomic<unsigned> _completed;
+  UIBackgroundTaskIdentifier _backgroundToken;
+  NSString *_requestIdentifier;
+  BGTask *_continuedTask;
+  dispatch_source_t _progressTimer;
 }
 
 RCT_EXPORT_MODULE(Unarchive)
@@ -217,64 +273,212 @@ RCT_EXPORT_MODULE(Unarchive)
   if ((self = [super init])) {
     _active.store(false);
     _cancelled.store(false);
+    _expired.store(false);
+    _progress.store(0);
+    _completed.store(0);
+    _backgroundToken = UIBackgroundTaskInvalid;
   }
   return self;
 }
 
-- (void)unarchive:(NSString *)archivePath
-       outputPath:(NSString *)outputPath
-     maximumBytes:(double)maximumBytes
-         password:(NSString *)password
-          resolve:(RCTPromiseResolveBlock)resolve
-           reject:(RCTPromiseRejectBlock)reject {
+- (void)runArchive:(NSString *)archivePath
+          outputPath:(NSString *)outputPath
+        maximumBytes:(double)maximumBytes
+            password:(NSString *)password
+          entryIndex:(double)entryIndex
+         visiblePath:(NSString *)visiblePath
+             resolve:(RCTPromiseResolveBlock)resolve
+              reject:(RCTPromiseRejectBlock)reject {
   bool idle = false;
   if (!_active.compare_exchange_strong(idle, true)) {
-    reject(@"RAR_BUSY", @"Ya hay una extracción RAR en curso.", nil);
+    reject(@"RAR_BUSY", @"Ya hay una operación RAR en curso.", nil);
     return;
   }
   _cancelled.store(false);
+  _progress.store(0);
+  _completed.store(0);
+  self.currentEntryName = @"";
   dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
     @autoreleasepool {
       NSFileManager *manager = NSFileManager.defaultManager;
       NSString *cache = [[NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES)
                           firstObject] stringByResolvingSymlinksInPath];
       NSString *source = [archivePath stringByResolvingSymlinksInPath];
-      NSString *staging = [[outputPath stringByDeletingLastPathComponent] stringByResolvingSymlinksInPath];
-      NSString *output = [staging stringByAppendingPathComponent:@"resultado"];
-      NSString *message = @"No se pudo extraer el archivo RAR.";
-      NSNumber *count = nil;
+      NSString *message = @"No se pudo procesar el archivo RAR.";
+      id value = nil;
       NSData *passwordBytes = [password dataUsingEncoding:NSUTF32LittleEndianStringEncoding];
       BOOL passwordError = NO;
       NSDictionary *attributes = [manager attributesOfItemAtPath:source error:nullptr];
       uint64_t inputSize = [attributes[NSFileSize] unsignedLongLongValue];
-      NSRange stageMatch = [staging.lastPathComponent rangeOfString:@"^descompresor-[0-9a-f-]{36}$"
-                                                           options:NSRegularExpressionSearch];
       if (password.length > 127 ||
           [password rangeOfCharacterFromSet:[NSCharacterSet characterSetWithRange:NSMakeRange(0, 1)]].location != NSNotFound) {
         message = @"La contraseña contiene caracteres no admitidos o es demasiado larga.";
       } else if (![source hasPrefix:[cache stringByAppendingString:@"/DocumentPicker/"]] ||
-          ![attributes[NSFileType] isEqualToString:NSFileTypeRegular] || !inputSize || inputSize > MaxJSInteger ||
-          ![[staging stringByDeletingLastPathComponent] isEqualToString:cache] || stageMatch.location == NSNotFound ||
-          ![outputPath.lastPathComponent isEqualToString:@"resultado"] ||
-          !(maximumBytes >= 1 && maximumBytes <= MaxJSInteger && std::trunc(maximumBytes) == maximumBytes) ||
-          mkdir(output.fileSystemRepresentation, 0700) != 0) {
-        message = @"No se pudo reservar una carpeta temporal para el RAR.";
-      } else {
-        ExtractState state{&self->_cancelled, static_cast<uint64_t>(maximumBytes), passwordBytes};
-        count = extractRar(source, output, state, &message);
+          ![attributes[NSFileType] isEqualToString:NSFileTypeRegular] || !inputSize || inputSize > MaxJSInteger) {
+        message = @"Se necesita una copia local válida del archivo RAR.";
+      } else if (!outputPath) {
+        auto listing = [NSMutableArray array];
+        ExtractState state{&self->_cancelled, &self->_expired, &self->_progress, &self->_completed, 0, passwordBytes};
+        NSString *indexRoot = [cache stringByAppendingPathComponent:@"descompresor-index"];
+        if (processRar(source, indexRoot, nil, -1, listing, state, &message)) {
+          NSData *data = [NSJSONSerialization dataWithJSONObject:listing options:0 error:nullptr];
+          value = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
+        }
         passwordError = state.passwordError;
+      } else {
+        NSString *staging = [[outputPath stringByDeletingLastPathComponent] stringByResolvingSymlinksInPath];
+        NSString *output = [staging stringByAppendingPathComponent:@"resultado"];
+        NSRange stageMatch = [staging.lastPathComponent rangeOfString:@"^descompresor-[0-9a-f-]{36}$"
+                                                             options:NSRegularExpressionSearch];
+        NSString *visible = visiblePath.length ? [visiblePath stringByResolvingSymlinksInPath] : nil;
+        NSString *documents = [[NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES)
+                                  firstObject] stringByResolvingSymlinksInPath];
+        NSString *root = [documents stringByAppendingPathComponent:@"Extracciones"];
+        BOOL visibleDirectory = NO;
+        BOOL visibleValid = !visible || ([[visible stringByDeletingLastPathComponent] isEqualToString:root] &&
+          [visible.lastPathComponent rangeOfString:@"^En curso [0-9a-f-]{36}$"
+                                           options:NSRegularExpressionSearch].location != NSNotFound &&
+          [manager fileExistsAtPath:visible isDirectory:&visibleDirectory] && visibleDirectory);
+        if (![[staging stringByDeletingLastPathComponent] isEqualToString:cache] || stageMatch.location == NSNotFound ||
+            ![outputPath.lastPathComponent isEqualToString:@"resultado"] || !visibleValid ||
+            !(maximumBytes >= 1 && maximumBytes <= MaxJSInteger && std::trunc(maximumBytes) == maximumBytes) ||
+            !(entryIndex >= -1 && entryIndex <= MaxEntries && std::trunc(entryIndex) == entryIndex) ||
+            mkdir(output.fileSystemRepresentation, 0700) != 0) {
+          message = @"No se pudo reservar una carpeta de extracción para el RAR.";
+        } else {
+          ExtractState state{&self->_cancelled, &self->_expired, &self->_progress, &self->_completed,
+            static_cast<uint64_t>(maximumBytes), passwordBytes, ^(NSString *name) { self.currentEntryName = name; }};
+          value = processRar(source, output, visible, static_cast<NSInteger>(entryIndex), nil, state, &message);
+          passwordError = state.passwordError;
+        }
       }
-      bool cancelled = self->_cancelled.load();
+      bool cancelled = self->_cancelled.load() || self->_expired.load();
       self->_active.store(false);
       if (cancelled) reject(@"RAR_CANCELLED", @"Extracción cancelada.", nil);
-      else if (count) resolve(count);
+      else if (value) resolve(value);
       else if (passwordError) {
         if (password.length) reject(@"RAR_WRONG_PASSWORD", @"La contraseña del RAR es incorrecta.", nil);
         else reject(@"RAR_PASSWORD_REQUIRED", @"El RAR necesita una contraseña.", nil);
-      }
-      else reject(@"RAR_ERROR", message, nil);
+      } else reject(@"RAR_ERROR", message, nil);
     }
   });
+}
+
+- (void)inspect:(NSString *)archivePath password:(NSString *)password
+        resolve:(RCTPromiseResolveBlock)resolve reject:(RCTPromiseRejectBlock)reject {
+  [self runArchive:archivePath outputPath:nil maximumBytes:0 password:password entryIndex:-1
+       visiblePath:nil resolve:resolve reject:reject];
+}
+
+- (void)unarchive:(NSString *)archivePath outputPath:(NSString *)outputPath
+     maximumBytes:(double)maximumBytes password:(NSString *)password entryIndex:(double)entryIndex
+      visiblePath:(NSString *)visiblePath resolve:(RCTPromiseResolveBlock)resolve reject:(RCTPromiseRejectBlock)reject {
+  [self runArchive:archivePath outputPath:outputPath maximumBytes:maximumBytes password:password entryIndex:entryIndex
+       visiblePath:visiblePath resolve:resolve reject:reject];
+}
+
+- (void)extractionProgress:(RCTPromiseResolveBlock)resolve reject:(RCTPromiseRejectBlock)reject {
+  NSDictionary *progress = @{@"written": @(_progress.load()), @"completed": @(_completed.load()),
+                             @"name": self.currentEntryName ?: @"", @"expired": @(_expired.load())};
+  NSData *data = [NSJSONSerialization dataWithJSONObject:progress options:0 error:nullptr];
+  resolve([[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding]);
+}
+
+- (void)endShortBackgroundTime {
+  if (_backgroundToken == UIBackgroundTaskInvalid) return;
+  [UIApplication.sharedApplication endBackgroundTask:_backgroundToken];
+  _backgroundToken = UIBackgroundTaskInvalid;
+}
+
+- (void)beginBackgroundExtraction:(double)totalBytes totalEntries:(double)totalEntries
+                          resolve:(RCTPromiseResolveBlock)resolve reject:(RCTPromiseRejectBlock)reject {
+  dispatch_async(dispatch_get_main_queue(), ^{
+    self->_expired.store(false);
+    __weak Unarchive *weakSelf = self;
+    self->_backgroundToken = [UIApplication.sharedApplication beginBackgroundTaskWithName:@"Extracción de archivos"
+        expirationHandler:^{ [weakSelf endShortBackgroundTime]; }];
+#if __IPHONE_OS_VERSION_MAX_ALLOWED >= 260000
+    if (@available(iOS 26.0, *)) {
+      NSString *identifier = [NSString stringWithFormat:@"%@.extraccion.%@",
+        NSBundle.mainBundle.bundleIdentifier, NSUUID.UUID.UUIDString];
+      self->_requestIdentifier = identifier;
+      BGTaskScheduler *scheduler = BGTaskScheduler.sharedScheduler;
+      BOOL registered = [scheduler registerForTaskWithIdentifier:identifier usingQueue:dispatch_get_main_queue()
+          launchHandler:^(__kindof BGTask *task) {
+        Unarchive *module = weakSelf;
+        if (!module || ![module->_requestIdentifier isEqualToString:identifier] ||
+            ![task isKindOfClass:BGContinuedProcessingTask.class]) {
+          [task setTaskCompletedWithSuccess:NO];
+          return;
+        }
+        module->_continuedTask = task;
+        BGContinuedProcessingTask *continued = (BGContinuedProcessingTask *)task;
+        continued.progress.totalUnitCount = 100;
+        if (totalEntries > 0) {
+          module->_progressTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
+          dispatch_source_set_timer(module->_progressTimer, DISPATCH_TIME_NOW, NSEC_PER_SEC, 100 * NSEC_PER_MSEC);
+          dispatch_source_set_event_handler(module->_progressTimer, ^{
+            Unarchive *current = weakSelf;
+            if (!current) return;
+            double fraction = totalBytes > 0 ? current->_progress.load() / totalBytes
+              : current->_completed.load() / totalEntries;
+            continued.progress.completedUnitCount = static_cast<int64_t>(std::fmin(99, fraction * 100));
+          });
+          dispatch_resume(module->_progressTimer);
+        }
+        task.expirationHandler = ^{
+          Unarchive *current = weakSelf;
+          if (current) current->_expired.store(true);
+        };
+        [module endShortBackgroundTime];
+      }];
+      if (registered) {
+        BGContinuedProcessingTaskRequest *request = [[BGContinuedProcessingTaskRequest alloc]
+          initWithIdentifier:identifier title:@"Descompresor" subtitle:@"Extrayendo archivos"];
+        if (![scheduler submitTaskRequest:request error:nullptr]) self->_requestIdentifier = nil;
+      } else {
+        self->_requestIdentifier = nil;
+      }
+    }
+#endif
+    resolve(nil);
+  });
+}
+
+- (void)endBackgroundExtraction:(BOOL)success resolve:(RCTPromiseResolveBlock)resolve reject:(RCTPromiseRejectBlock)reject {
+  dispatch_async(dispatch_get_main_queue(), ^{
+    [self endShortBackgroundTime];
+    if (self->_progressTimer) {
+      dispatch_source_cancel(self->_progressTimer);
+      self->_progressTimer = nil;
+    }
+    if (self->_continuedTask) {
+      self->_continuedTask.expirationHandler = nil;
+      [self->_continuedTask setTaskCompletedWithSuccess:success && !self->_expired.load()];
+      self->_continuedTask = nil;
+    } else if (self->_requestIdentifier) {
+      [BGTaskScheduler.sharedScheduler cancelTaskRequestWithIdentifier:self->_requestIdentifier];
+    }
+    self->_requestIdentifier = nil;
+    self->_expired.store(false);
+    resolve(nil);
+  });
+}
+
+- (void)updateBackgroundProgress:(double)percent resolve:(RCTPromiseResolveBlock)resolve reject:(RCTPromiseRejectBlock)reject {
+  dispatch_async(dispatch_get_main_queue(), ^{
+#if __IPHONE_OS_VERSION_MAX_ALLOWED >= 260000
+    if (@available(iOS 26.0, *)) {
+      BGContinuedProcessingTask *task = (BGContinuedProcessingTask *)self->_continuedTask;
+      if (task && std::isfinite(percent)) task.progress.completedUnitCount = static_cast<int64_t>(std::fmin(100, std::fmax(0, percent)));
+    }
+#endif
+    resolve(nil);
+  });
+}
+
+- (void)notifyFilesChanged:(RCTPromiseResolveBlock)resolve reject:(RCTPromiseRejectBlock)reject {
+  resolve(nil);
 }
 
 - (void)cancelUnarchive:(RCTPromiseResolveBlock)resolve reject:(RCTPromiseRejectBlock)reject {

@@ -96,3 +96,35 @@ test('extrae un ZIP64 con un presupuesto de 16 GiB', async () => {
   assert.equal(result.count, 1);
   assert.deepEqual(result.entries.get('texto.txt'), original);
 });
+
+test('informa el porcentaje a partir del tamaño de todas las entradas', async () => {
+  const zip = await makeZip([
+    { name: 'uno.txt', source: arrayReader(Buffer.from('123')) },
+    { name: 'dos.txt', source: arrayReader(Buffer.from('45678')) },
+  ]);
+  const progress = [];
+  await extractZip(arrayReader(zip), 8, new AbortController().signal, async (_target, extract) => {
+    await extract(async () => {});
+  }, (event) => progress.push(event));
+  assert.deepEqual(progress[0], { written: 0, total: 8, completed: 0, entries: 2, name: 'uno.txt' });
+  assert.ok(progress.some(({ written, completed }) => written === 3 && completed === 1));
+  assert.deepEqual(progress.at(-1), { written: 8, total: 8, completed: 2, entries: 2, name: 'dos.txt' });
+});
+
+test('la vista previa lee el índice y abre solo la entrada elegida', async () => {
+  const { inspectZip, previewZipEntry } = require('../zipArchives.js');
+  const zip = await makeZip([
+    { name: 'contenido/', source: undefined },
+    { name: 'contenido/primero.txt', source: arrayReader(Buffer.from('primero')) },
+    { name: 'contenido/segundo.txt', source: arrayReader(Buffer.from('segundo')) },
+  ]);
+  const signal = new AbortController().signal;
+  const entries = await inspectZip(arrayReader(zip), signal);
+  assert.deepEqual(entries.map(({ name }) => name), ['contenido', 'contenido/primero.txt', 'contenido/segundo.txt']);
+  const chunks = [];
+  await previewZipEntry(arrayReader(zip), entries[2].id, 7, signal, async (chunk) => chunks.push(Buffer.from(chunk)));
+  assert.equal(Buffer.concat(chunks).toString(), 'segundo');
+  await assert.rejects(previewZipEntry(arrayReader(zip), entries[2].id, 6, signal, async () => {
+    assert.fail('La entrada excede el presupuesto de previsualización');
+  }), /límite de la vista previa/);
+});

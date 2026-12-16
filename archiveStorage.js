@@ -1,7 +1,7 @@
 import { randomUUID } from 'expo-crypto';
 import { Directory, File, FileMode, Paths } from 'expo-file-system';
 import utils from './extractionUtils.js';
-import { extractZip, writeZip } from './zipArchives.js';
+import { extractZip, inspectZip, previewZipEntry, writeZip } from './zipArchives.js';
 
 const {
   CHUNK_BYTES, MAX_ENTRIES, checkSize, getOutputLimit, getSafeFileName, getSafeFolderName,
@@ -124,40 +124,9 @@ export async function compressSelectedFiles(assets, signal, onProgress) {
   }
 }
 
-/**
- * @param {File} source
- * @param {Directory} result
- * @param {number} limit
- * @param {AbortSignal} signal
- * @param {(written: number) => void} onProgress
- */
-async function extractZipToDirectory(source, result, limit, signal, onProgress) {
-  result.create({ overwrite: false });
-  const reader = fileReader(source);
-  try {
-    return await extractZip(reader, limit, signal, async ({ parts, directory }, extract) => {
-      if (directory) {
-        new Directory(result, ...parts).create({ intermediates: true, idempotent: true });
-        return;
-      }
-      const destination = new File(result, ...parts);
-      destination.create({ intermediates: true, overwrite: false });
-      const handle = destination.open(FileMode.WriteOnly);
-      try {
-        await extract?.(async (bytes) => {
-          for (let offset = 0; offset < bytes.length; offset += CHUNK_BYTES) {
-            signal.throwIfAborted();
-            await handle.writeBytes(bytes.subarray(offset, offset + CHUNK_BYTES));
-          }
-        });
-      } finally {
-        handle.close();
-      }
-    }, onProgress);
-  } finally {
-    reader.close();
-  }
-}
+/** @typedef {typeof import('react-native-unarchive')} NativeArchive */
+/** @typedef {import('./zipArchives').ArchiveEntry} ArchiveEntry */
+/** @typedef {import('./zipArchives').ArchiveProgress} ArchiveProgress */
 
 /** @param {string} uri */
 function nativePath(uri) {
@@ -165,22 +134,108 @@ function nativePath(uri) {
   return decodeURIComponent(uri.slice('file://'.length));
 }
 
-/** @param {File} source @param {Directory} result @param {number} limit @param {AbortSignal} signal @param {string} password */
-async function extractRarToDirectory(source, result, limit, signal, password) {
-  /** @type {typeof import('react-native-unarchive')} */
-  let native;
-  try {
-    native = await import('react-native-unarchive');
-  } catch {
-    throw new Error('Para extraer RAR instala una compilación nativa de Descompresor.');
-  }
+/** @returns {Promise<NativeArchive|null>} */
+async function loadNative() {
+  return import('react-native-unarchive').catch(() => null);
+}
+
+/** @param {File} source */
+function checkArchive(source) {
+  if (!source.exists || source.size <= 0) throw new Error('El archivo está vacío o no se puede leer.');
+  checkSize(source.size, Number.MAX_SAFE_INTEGER, 'El tamaño del archivo no se puede representar.');
+}
+
+/** @template T @param {NativeArchive} native @param {AbortSignal} signal @param {() => Promise<T>} run */
+async function cancelNativeWithSignal(native, signal, run) {
   signal.throwIfAborted();
   const cancel = () => { void native.cancelUnarchive().catch(() => undefined); };
   signal.addEventListener('abort', cancel, { once: true });
   try {
-    return await native.unarchive(nativePath(source.uri), nativePath(result.uri), limit, password);
+    return await run();
   } finally {
     signal.removeEventListener('abort', cancel);
+  }
+}
+
+/**
+ * @param {{uri: string}} asset
+ * @param {'zip' | 'rar'} format
+ * @param {AbortSignal} signal
+ * @param {string} [password]
+ * @returns {Promise<ArchiveEntry[]>}
+ */
+export async function inspectSelectedArchive(asset, format, signal, password = '') {
+  const source = new File(asset.uri);
+  checkArchive(source);
+  if (format === 'rar') {
+    const native = await loadNative();
+    if (!native) throw new Error('Para abrir RAR instala una compilación nativa de Descompresor.');
+    const result = await cancelNativeWithSignal(native, signal, () => native.inspect(nativePath(source.uri), password));
+    return JSON.parse(result);
+  }
+  const reader = fileReader(source);
+  try {
+    return await inspectZip(reader, signal);
+  } finally {
+    reader.close();
+  }
+}
+
+/** @param {File} file @param {AbortSignal} signal @param {(write: (bytes: Uint8Array) => Promise<void>) => Promise<void>} extract */
+async function writeTemporaryFile(file, signal, extract) {
+  file.create({ overwrite: false });
+  const handle = file.open(FileMode.WriteOnly);
+  try {
+    await extract(async (bytes) => {
+      for (let offset = 0; offset < bytes.length; offset += CHUNK_BYTES) {
+        signal.throwIfAborted();
+        await handle.writeBytes(bytes.subarray(offset, offset + CHUNK_BYTES));
+      }
+    });
+  } finally {
+    handle.close();
+  }
+}
+
+/** @param {NativeArchive|null} native */
+function notifyFiles(native) {
+  if (native) void native.notifyFilesChanged().catch(() => undefined);
+}
+
+/**
+ * @param {File} source
+ * @param {Directory} work
+ * @param {Directory} visible
+ * @param {number} limit
+ * @param {AbortSignal} signal
+ * @param {(progress: ArchiveProgress) => void} onProgress
+ * @param {() => void} checkBackground
+ * @param {NativeArchive|null} native
+ */
+async function extractZipToDirectory(source, work, visible, limit, signal, onProgress, checkBackground, native) {
+  const reader = fileReader(source);
+  try {
+    return await extractZip(reader, limit, signal, async ({ parts, directory }, extract) => {
+      checkBackground();
+      if (directory) {
+        new Directory(visible, ...parts).create({ intermediates: true, idempotent: true });
+      } else {
+        const temporary = new File(work, 'entrada');
+        await writeTemporaryFile(temporary, signal, async (write) => {
+          await extract(async (bytes) => {
+            checkBackground();
+            await write(bytes);
+          });
+        });
+        const destination = new File(visible, ...parts);
+        new Directory(visible, ...parts.slice(0, -1)).create({ intermediates: true, idempotent: true });
+        signal.throwIfAborted();
+        await temporary.move(destination, { overwrite: false });
+      }
+      notifyFiles(native);
+    }, onProgress);
+  } finally {
+    reader.close();
   }
 }
 
@@ -188,27 +243,153 @@ async function extractRarToDirectory(source, result, limit, signal, password) {
  * @param {{uri: string, name: string}} asset
  * @param {'zip' | 'rar'} format
  * @param {AbortSignal} signal
- * @param {(written: number) => void} onProgress
+ * @param {(progress: ArchiveProgress) => void} onProgress
  * @param {string} [password]
+ * @param {(location: string) => void} [onLocation]
  */
-export async function extractSelectedArchive(asset, format, signal, onProgress, password = '') {
+export async function extractSelectedArchive(asset, format, signal, onProgress, password = '', onLocation) {
   const source = new File(asset.uri);
-  if (!source.exists || source.size <= 0) throw new Error('El archivo está vacío o no se puede leer.');
-  checkSize(source.size, Number.MAX_SAFE_INTEGER, 'El tamaño del archivo no se puede representar.');
+  checkArchive(source);
+  const native = await loadNative();
+  let total = 0;
+  let entries = 0;
+  if (format === 'rar') {
+    if (!native) throw new Error('Para extraer RAR instala una compilación nativa de Descompresor.');
+    const index = await inspectSelectedArchive(asset, format, signal, password);
+    if (!password && index.some((entry) => entry.encrypted)) {
+      throw Object.assign(new Error('El RAR necesita una contraseña.'), { code: 'RAR_PASSWORD_REQUIRED' });
+    }
+    total = index.reduce((sum, entry) => sum + entry.size, 0);
+    entries = index.length;
+  }
+  signal.throwIfAborted();
   const { directory, id } = createWorkspace();
+  const root = new Directory(Paths.document, 'Extracciones');
+  const visible = new Directory(root, `En curso ${id}`);
+  let visibleCreated = false;
+  let published = false;
+  let background = false;
+  let expired = false;
+  let checking = false;
+  let lastPercent = -1;
+  let stopUpdates = false;
+  let nativeStarted = false;
+  const checkBackground = () => {
+    if (expired) throw new Error('El sistema detuvo la extracción en segundo plano.');
+  };
+  /** @param {ArchiveProgress} progress */
+  function report(progress) {
+    onProgress(progress);
+    const fraction = progress.total > 0
+      ? progress.written / progress.total
+      : progress.completed / Math.max(progress.entries, 1);
+    const percent = Math.min(99, Math.floor(fraction * 100));
+    if (format === 'zip' && background && native && percent !== lastPercent) {
+      lastPercent = percent;
+      void native.updateBackgroundProgress(percent).catch(() => undefined);
+    }
+  }
+  async function poll() {
+    if (!native || checking || stopUpdates) return;
+    checking = true;
+    try {
+      const current = JSON.parse(await native.extractionProgress());
+      if (stopUpdates) return;
+      expired = current.expired;
+      if (format === 'rar' && nativeStarted) {
+        report({ written: current.written, completed: current.completed, total, entries, name: current.name });
+      }
+    } catch {
+      // The next sample can still report progress if the bridge was busy.
+    } finally {
+      checking = false;
+    }
+  }
+
+  /** @type {ReturnType<typeof setInterval> | undefined} */
+  let timer;
   try {
-    // The picker has already copied the input into cache, on the same volume as the result.
     const limit = getOutputLimit(Paths.availableDiskSpace);
-    const result = new Directory(directory, 'resultado');
-    const count = format === 'zip'
-      ? await extractZipToDirectory(source, result, limit, signal, onProgress)
-      : await extractRarToDirectory(source, result, limit, signal, password);
+    if (format === 'rar') checkSize(total, limit, 'La extracción supera el límite de espacio disponible.');
+    root.create({ intermediates: true, idempotent: true });
+    visible.create({ overwrite: false });
+    visibleCreated = true;
+    onLocation?.(visible.name);
+    notifyFiles(native);
+    if (native) background = await native.beginBackgroundExtraction(total, entries).then(() => true, () => false);
+    timer = setInterval(() => { void poll(); }, 350);
+
+    let count;
+    if (format === 'rar' && native) {
+      report({ written: 0, total, completed: 0, entries });
+      const result = new Directory(directory, 'resultado');
+      count = await cancelNativeWithSignal(native, signal, () => {
+        nativeStarted = true;
+        return native.unarchive(nativePath(source.uri), nativePath(result.uri), limit, password, -1, nativePath(visible.uri));
+      });
+    } else {
+      count = await extractZipToDirectory(source, directory, visible, limit, signal, report, checkBackground, native);
+    }
     signal.throwIfAborted();
-    const destination = new Directory(Paths.document, `${getSafeFolderName(asset.name)}-${id}`);
-    await result.move(destination, { overwrite: false });
+    if (background && native) {
+      checkBackground();
+      if (JSON.parse(await native.extractionProgress()).expired) {
+        throw new Error('El sistema detuvo la extracción en segundo plano.');
+      }
+    }
+    const destination = new Directory(root, `${getSafeFolderName(asset.name)}-${id}`);
+    await visible.move(destination, { overwrite: false });
+    published = true;
     return { directory: destination, count };
   } finally {
+    stopUpdates = true;
+    if (timer !== undefined) clearInterval(timer);
+    if (visibleCreated && !published) removeTemporary(visible);
+    notifyFiles(native);
     removeTemporary(directory);
+    if (background && native) await native.endBackgroundExtraction(published).catch(() => undefined);
+  }
+}
+
+/**
+ * @param {{uri: string}} asset
+ * @param {'zip' | 'rar'} format
+ * @param {ArchiveEntry} entry
+ * @param {number} limit
+ * @param {AbortSignal} signal
+ * @param {string} [password]
+ */
+export async function prepareEntryPreview(asset, format, entry, limit, signal, password = '') {
+  const source = new File(asset.uri);
+  checkArchive(source);
+  limit = Math.min(limit, getOutputLimit(Paths.availableDiskSpace));
+  checkSize(entry.size, limit, 'El archivo supera el límite de la vista previa o el espacio libre.');
+  const { directory } = createWorkspace();
+  try {
+    const parts = entry.name.split('/');
+    let file;
+    if (format === 'rar') {
+      const native = await loadNative();
+      if (!native) throw new Error('Para abrir RAR instala una compilación nativa de Descompresor.');
+      const root = new Directory(directory, 'resultado');
+      await cancelNativeWithSignal(native, signal, () =>
+        native.unarchive(nativePath(source.uri), nativePath(root.uri), limit, password, entry.id, ''));
+      file = new File(root, ...parts);
+    } else {
+      file = new File(directory, parts.at(-1));
+      const reader = fileReader(source);
+      try {
+        await writeTemporaryFile(file, signal, (write) => previewZipEntry(reader, entry.id, limit, signal, write));
+      } finally {
+        reader.close();
+      }
+    }
+    signal.throwIfAborted();
+    if (!file.exists || file.size !== entry.size) throw new Error('No se pudo completar la vista previa.');
+    return { file, dispose: () => removeTemporary(directory) };
+  } catch (error) {
+    removeTemporary(directory);
+    throw error;
   }
 }
 

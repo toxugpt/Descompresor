@@ -50,60 +50,129 @@ export async function writeZip(entries, output, signal, onProgress) {
   await writer.close();
 }
 
+/** @typedef {{id: number, name: string, directory: boolean, size: number, encrypted: boolean}} ArchiveEntry */
+/** @typedef {{written: number, total: number, completed: number, entries: number, name?: string}} ArchiveProgress */
+
+/** @param {ArchiveReader} source */
+function openZip(source) {
+  return new ZipReader(new StreamReader(source), {
+    strictness: 'strict',
+    checkSignature: true,
+    checkOverlappingEntry: true,
+  });
+}
+
+/** @param {ReturnType<typeof openZip>} reader @param {AbortSignal} signal */
+async function readEntries(reader, signal) {
+  const paths = new EntryPaths();
+  const entries = [];
+  for await (const entry of reader.getEntriesGenerator({ signal })) {
+    signal.throwIfAborted();
+    const parts = paths.add(entry.filename, entry.directory);
+    const fileType = (entry.unixMode ?? 0) & 0o170000;
+    if (entry.symlink || (fileType && fileType !== (entry.directory ? 0o040000 : 0o100000))) {
+      throw new Error('El ZIP contiene enlaces o archivos especiales.');
+    }
+    const size = entry.uncompressedSize;
+    checkSize(size, entry.directory ? 0 : Number.MAX_SAFE_INTEGER, 'Una entrada tiene un tamaño inválido.');
+    entries.push({
+      parts,
+      entry,
+      info: { id: entries.length, name: parts.join('/'), directory: entry.directory, size, encrypted: entry.encrypted },
+    });
+  }
+  return entries;
+}
+
+/** @param {ArchiveReader} source @param {AbortSignal} signal @returns {Promise<ArchiveEntry[]>} */
+export async function inspectZip(source, signal) {
+  const reader = openZip(source);
+  try {
+    return (await readEntries(reader, signal)).map(({ info }) => info);
+  } finally {
+    await reader.close();
+  }
+}
+
+/**
+ * @param {import('@zip.js/zip.js').FileEntry} entry
+ * @param {AbortSignal} signal
+ * @param {(bytes: Uint8Array) => Promise<void>} write
+ * @param {(written: number) => void} [onProgress]
+ */
+async function writeVerifiedEntry(entry, signal, write, onProgress) {
+  let written = 0;
+  const output = new WritableStream({
+    async write(chunk) {
+      signal.throwIfAborted();
+      checkSize(chunk.byteLength, entry.uncompressedSize - written, 'El tamaño real descomprimido excede el declarado.');
+      await write(chunk);
+      written += chunk.byteLength;
+      onProgress?.(written);
+    },
+  });
+  await entry.getData(output, { signal });
+  if (written !== entry.uncompressedSize) throw new Error('Una entrada quedó incompleta.');
+}
+
+/**
+ * @param {ArchiveReader} source
+ * @param {number} id
+ * @param {number} limit
+ * @param {AbortSignal} signal
+ * @param {(bytes: Uint8Array) => Promise<void>} write
+ */
+export async function previewZipEntry(source, id, limit, signal, write) {
+  const reader = openZip(source);
+  try {
+    const match = (await readEntries(reader, signal))[id];
+    if (!match || match.entry.directory === true) throw new Error('No se encontró el archivo en el ZIP.');
+    if (match.entry.encrypted) throw new Error('La vista previa de archivos ZIP cifrados no está disponible.');
+    checkSize(match.info.size, limit, 'El archivo supera el límite de la vista previa.');
+    await writeVerifiedEntry(match.entry, signal, write);
+  } finally {
+    await reader.close();
+  }
+}
+
 /**
  * @param {ArchiveReader} source
  * @param {number} outputLimit
  * @param {AbortSignal} signal
  * @param {(target: ExtractionTarget, extract?: (write: (chunk: Uint8Array) => Promise<void>) => Promise<void>) => Promise<void>} createTarget
- * @param {(written: number) => void} [onProgress]
+ * @param {(progress: ArchiveProgress) => void} [onProgress]
  */
 export async function extractZip(source, outputLimit, signal, createTarget, onProgress) {
   checkSize(outputLimit, Number.MAX_SAFE_INTEGER, 'El límite de extracción no es válido.');
-  const reader = new ZipReader(new StreamReader(source), {
-    strictness: 'strict',
-    checkSignature: true,
-    checkOverlappingEntry: true,
-  });
-  const paths = new EntryPaths();
-  let totalDeclared = 0;
-  let totalWritten = 0;
-  let count = 0;
+  const reader = openZip(source);
   try {
-    for await (const entry of reader.getEntriesGenerator({ signal })) {
+    const entries = await readEntries(reader, signal);
+    let total = 0;
+    for (const { info } of entries) {
+      if (info.encrypted) throw new Error('El ZIP contiene entradas cifradas.');
+      checkSize(info.size, outputLimit - total, 'La extracción supera el límite de espacio disponible.');
+      total += info.size;
+    }
+    let written = 0;
+    let count = 0;
+    for (const [completed, { parts, entry, info }] of entries.entries()) {
       signal.throwIfAborted();
-      const parts = paths.add(entry.filename, entry.directory);
-      const fileType = (entry.unixMode ?? 0) & 0o170000;
-      if (entry.encrypted || entry.symlink ||
-          (fileType && fileType !== (entry.directory ? 0o040000 : 0o100000))) {
-        throw new Error('El ZIP contiene entradas cifradas, enlaces o archivos especiales.');
-      }
-      const target = { parts, directory: entry.directory };
-      if (entry.directory === true) {
-        if (entry.uncompressedSize !== 0) throw new Error('El ZIP contiene una carpeta inválida.');
-        await createTarget(target);
-        continue;
-      }
-
-      checkSize(entry.uncompressedSize, outputLimit - totalDeclared, 'La extracción supera el límite de espacio disponible.');
-      totalDeclared += entry.uncompressedSize;
-      await createTarget(target, async (write) => {
-        let written = 0;
-        const output = new WritableStream({
-          async write(chunk) {
-            signal.throwIfAborted();
-            if (chunk.byteLength > entry.uncompressedSize - written || chunk.byteLength > outputLimit - totalWritten) {
-              throw new Error('El tamaño real descomprimido excede el límite permitido.');
-            }
-            written += chunk.byteLength;
-            totalWritten += chunk.byteLength;
-            await write(chunk);
-            onProgress?.(totalWritten);
-          },
-        });
-        await entry.getData(output, { signal });
-        if (written !== entry.uncompressedSize) throw new Error('Una entrada quedó incompleta.');
+      const report = (bytes, items) => onProgress?.({
+        written: bytes, total, completed: items, entries: entries.length, name: info.name,
       });
-      count++;
+      report(written, completed);
+      const target = { parts, directory: info.directory };
+      if (entry.directory === true) {
+        await createTarget(target);
+      } else {
+        const file = entry;
+        await createTarget(target, (write) => writeVerifiedEntry(file, signal, write, (bytes) => {
+          report(written + bytes, completed);
+        }));
+        written += info.size;
+        count++;
+      }
+      report(written, completed + 1);
     }
     return count;
   } finally {

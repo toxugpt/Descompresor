@@ -22,6 +22,7 @@ import {
   removePickerCopies,
 } from './archiveStorage';
 import extractionUtils from './extractionUtils';
+import ArchivePreview from './ArchivePreview';
 
 const { getArchiveExtension } = extractionUtils;
 
@@ -42,6 +43,13 @@ const MODES = {
     action: 'Seleccionar archivo',
     formats: ['ZIP', 'CBZ', 'RAR', 'CBR'],
   },
+  preview: {
+    label: 'VISTA PREVIA',
+    title: 'Ver contenido',
+    description: 'Abre fotos, vídeos o texto de un comprimido y consulta su lista de archivos.',
+    action: 'Abrir comprimido',
+    formats: ['ZIP', 'CBZ', 'RAR', 'CBR'],
+  },
 };
 
 /** @param {any} error */
@@ -60,7 +68,7 @@ const INITIAL_STATUS = {
 };
 
 export default function App() {
-  const [mode, setMode] = useState(/** @type {'compress'|'extract'} */ ('compress'));
+  const [mode, setMode] = useState(/** @type {'compress'|'extract'|'preview'} */ ('compress'));
   const [busy, setBusy] = useState(false);
   const [canCancel, setCanCancel] = useState(false);
   const [cancelRequested, setCancelRequested] = useState(false);
@@ -73,15 +81,20 @@ export default function App() {
   const [passwordPrompt, setPasswordPrompt] = useState(/** @type {string|null} */ (null));
   const [passwordInput, setPasswordInput] = useState('');
   const passwordResponse = useRef(/** @type {((password: string|null) => void)|null} */ (null));
+  const [preview, setPreview] = useState(
+    /** @type {{asset: import('expo-document-picker').DocumentPickerAsset, format: 'zip'|'rar'}|null} */ (null)
+  );
+  const [extractionLocation, setExtractionLocation] = useState('');
   const currentMode = MODES[mode];
 
-  /** @param {'compress'|'extract'} nextMode */
+  /** @param {'compress'|'extract'|'preview'} nextMode */
   function changeMode(nextMode) {
     if (operation.current) return;
     setMode(nextMode);
     setStatus(INITIAL_STATUS);
     setOutput(null);
     setProgress(null);
+    setExtractionLocation('');
   }
 
   function cancelOperation() {
@@ -112,19 +125,21 @@ export default function App() {
    * @param {import('expo-document-picker').DocumentPickerAsset} asset
    * @param {'zip'|'rar'} format
    * @param {AbortController} controller
-   * @param {(written: number) => void} onProgress
+   * @param {(progress: import('./zipArchives').ArchiveProgress) => void} onProgress
    */
   async function extractWithPassword(asset, format, controller, onProgress) {
     let password = '';
     for (;;) {
       try {
-        return await extractSelectedArchive(asset, format, controller.signal, onProgress, password);
+        return await extractSelectedArchive(asset, format, controller.signal, onProgress, password, setExtractionLocation);
       } catch (error) {
         controller.signal.throwIfAborted();
         const code = error?.code;
         if (format !== 'rar' || (code !== 'RAR_PASSWORD_REQUIRED' && code !== 'RAR_WRONG_PASSWORD')) {
           throw error;
         }
+        setExtractionLocation('');
+        setProgress(null);
         password = await requestPassword(code === 'RAR_WRONG_PASSWORD'
           ? 'La contraseña es incorrecta. Inténtalo de nuevo.'
           : 'Introduce la contraseña para extraer este RAR.');
@@ -143,6 +158,7 @@ export default function App() {
     setBusy(true);
     setProgress(null);
     setOutput(null);
+    setExtractionLocation('');
     setStatus({
       type: 'working',
       title: 'Selecciona el contenido',
@@ -180,15 +196,30 @@ export default function App() {
         if (!['zip', 'cbz', 'rar', 'cbr'].includes(extension)) {
           throw new Error('Selecciona un archivo ZIP, CBZ, RAR o CBR.');
         }
-        setStatus({ type: 'working', title: 'Extrayendo archivos', detail: asset.name });
+        if (mode === 'preview') {
+          setPreview({ asset, format });
+          assets = [];
+          setStatus(INITIAL_STATUS);
+          return;
+        }
+        setStatus({ type: 'working', title: 'Preparando extracción', detail: asset.name });
         let lastProgressUpdate = Date.now();
-        const { directory, count } = await extractWithPassword(asset, format, controller, (written) => {
+        const { directory, count } = await extractWithPassword(asset, format, controller, (progress) => {
           const now = Date.now();
-          if (now - lastProgressUpdate < 250) return;
+          if (now - lastProgressUpdate < 250 && progress.completed !== progress.entries) return;
           lastProgressUpdate = now;
-          const mib = written / (1024 * 1024);
+          const fraction = progress.total > 0
+            ? progress.written / progress.total
+            : progress.completed / Math.max(progress.entries, 1);
+          setProgress(Math.min(99, Math.floor(fraction * 100)));
+          const mib = progress.written / (1024 * 1024);
           const size = mib >= 1024 ? `${(mib / 1024).toFixed(1)} GiB` : `${Math.floor(mib)} MiB`;
-          setStatus({ type: 'working', title: 'Extrayendo archivos', detail: `${size} extraídos.` });
+          setStatus({
+            type: 'working',
+            title: 'Extrayendo archivos',
+            detail: `${size} · ${progress.completed} de ${progress.entries} entradas` +
+              (progress.name ? `\n${progress.name}` : ''),
+          });
         });
         setOutput({ uri: directory.uri, directory });
         setStatus({
@@ -196,8 +227,8 @@ export default function App() {
           title: 'Archivo extraído',
           detail: `${count} ${count === 1 ? 'archivo extraído' : 'archivos extraídos'}. ` +
             (Platform.OS === 'ios'
-              ? `Disponible en Archivos > En mi iPhone > Descompresor > ${directory.name}.`
-              : 'Abre «Compartir resultado» para exportar la carpeta como ZIP.'),
+              ? `Disponible en Archivos > En mi iPhone > Descompresor > Extracciones > ${directory.name}.`
+              : `Disponible en Archivos > Descompresor > ${directory.name}. También puedes compartirla como ZIP.`),
         });
       }
       setProgress(100);
@@ -206,11 +237,13 @@ export default function App() {
         ? { type: 'idle', title: 'Operación cancelada', detail: 'Se descartó el resultado pendiente.' }
         : {
           type: 'error',
-          title: mode === 'compress' ? 'No se pudo comprimir' : 'No se pudo extraer',
+          title: mode === 'compress' ? 'No se pudo comprimir'
+            : mode === 'preview' ? 'No se pudo abrir el comprimido' : 'No se pudo extraer',
           detail: getErrorMessage(error),
         });
     } finally {
       removePickerCopies(assets);
+      setExtractionLocation('');
       operation.current = null;
       setBusy(false);
       setCanCancel(false);
@@ -257,6 +290,7 @@ export default function App() {
     <SafeAreaProvider>
       <SafeAreaView style={styles.safeArea}>
         <StatusBar style="dark" />
+        {preview && <ArchivePreview asset={preview.asset} format={preview.format} onClose={() => setPreview(null)} />}
         {passwordPrompt !== null && (
           <Modal
             visible
@@ -318,8 +352,8 @@ export default function App() {
         </View>
 
         <View style={styles.segmentedControl}>
-          {/** @type {Array<'compress'|'extract'>} */ (
-            ['compress', 'extract']
+          {/** @type {Array<'compress'|'extract'|'preview'>} */ (
+            ['compress', 'extract', 'preview']
           ).map((key) => (
             <Pressable
               key={key}
@@ -399,6 +433,12 @@ export default function App() {
           </Text>
           <Text style={styles.statusTitle}>{status.title}</Text>
           <Text style={styles.statusDetail}>{status.detail}</Text>
+          {extractionLocation && (
+            <Text style={styles.statusDetail}>
+              {Platform.OS === 'ios' ? 'Archivos › En mi iPhone › Descompresor › Extracciones' : 'Archivos › Descompresor'}
+              {' › '}{extractionLocation}
+            </Text>
+          )}
 
           {status.type === 'working' || status.type === 'success' ? (
             <View style={styles.progressContainer} accessibilityLiveRegion="polite">
