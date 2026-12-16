@@ -1,21 +1,22 @@
 import { useRef, useState } from 'react';
 import { useEvent } from 'expo';
-import { ActivityIndicator, FlatList, Image, KeyboardAvoidingView, Modal, Platform, Pressable, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native';
+import { Image } from 'expo-image';
+import { ActivityIndicator, FlatList, KeyboardAvoidingView, Modal, Platform, Pressable, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { VideoView, useVideoPlayer } from 'expo-video';
-import { inspectSelectedArchive, prepareEntryPreview, removePickerCopies } from './archiveStorage';
+import { inspectSelectedArchive, prepareEntryPreview } from './archiveStorage';
 import utils from './extractionUtils';
 
-const { getArchiveExtension } = utils;
+const { getArchiveExtension, TEXT_PREVIEW_BYTES } = utils;
 const MIB = 1024 ** 2;
 
 /** @param {string} name */
 function previewType(name) {
   const extension = getArchiveExtension(name);
-  if (/^(jpe?g|png|gif|webp|bmp|heic|heif)$/.test(extension)) return { kind: 'image', limit: 32 * MIB };
-  if (/^(mp4|mov|m4v|webm|mkv|3gp)$/.test(extension)) return { kind: 'video', limit: 512 * MIB };
+  if (/^(jpe?g|png|gif|webp|bmp|heic|heif)$/.test(extension)) return 'image';
+  if (/^(mp4|mov|m4v|webm|mkv|3gp)$/.test(extension)) return 'video';
   if (/^(txt|md|log|csv|tsv|json|xml|ya?ml|html?|ini|toml|srt|vtt|js|ts|css|py|sql|sh)$/.test(extension)) {
-    return { kind: 'text', limit: MIB };
+    return 'text';
   }
   return null;
 }
@@ -37,9 +38,9 @@ function VideoPreview({ uri }) {
 }
 
 /** @typedef {import('./zipArchives').ArchiveEntry} ArchiveEntry */
-/** @typedef {{entry: ArchiveEntry, kind?: string, uri?: string, text?: string}} Preview */
+/** @typedef {{entry: ArchiveEntry, kind?: string, uri?: string, text?: string, truncated?: boolean}} Preview */
 
-/** @param {{asset: {name: string, uri: string}, format: 'zip'|'rar', onClose: () => void}} props */
+/** @param {{asset: import('./previewSource').PreviewSource, format: 'zip'|'rar', onClose: () => void}} props */
 export default function ArchivePreview({ asset, format, onClose }) {
   const [entries, setEntries] = useState(/** @type {ArchiveEntry[]|null} */ (null));
   const [preview, setPreview] = useState(/** @type {Preview|null} */ (null));
@@ -79,11 +80,12 @@ export default function ArchivePreview({ asset, format, onClose }) {
     pending.current = (async () => {
       try {
         if (entry && type) {
-          const prepared = await prepareEntryPreview(asset, format, entry, type.limit, controller.signal, candidate);
+          const prepared = await prepareEntryPreview(asset, format, entry, controller.signal, candidate,
+            type === 'text' ? TEXT_PREVIEW_BYTES : 0);
           dispose.current = prepared.dispose;
-          const text = type.kind === 'text' ? await prepared.file.text() : undefined;
+          const text = type === 'text' ? await prepared.file.text() : undefined;
           controller.signal.throwIfAborted();
-          setPreview({ entry, kind: type.kind, uri: prepared.file.uri, text });
+          setPreview({ entry, kind: type, uri: prepared.file.uri, text, truncated: prepared.truncated });
         } else {
           const index = await inspectSelectedArchive(asset, format, controller.signal, candidate);
           controller.signal.throwIfAborted();
@@ -111,7 +113,7 @@ export default function ArchivePreview({ asset, format, onClose }) {
     active.current?.abort();
     await pending.current;
     releasePreview();
-    removePickerCopies([asset]);
+    await asset.release().catch(() => undefined);
     password.current = '';
     onClose();
   }
@@ -184,12 +186,13 @@ export default function ArchivePreview({ asset, format, onClose }) {
             </View>
           )}
           {preview?.kind === 'image' && (
-            <Image source={{ uri: preview.uri }} style={styles.media} resizeMode="contain" accessibilityLabel={preview.entry.name}
+            <Image source={{ uri: preview.uri }} style={styles.media} contentFit="contain" allowDownscaling cachePolicy="none" accessibilityLabel={preview.entry.name}
               onError={() => setError('Este dispositivo no pudo mostrar la imagen.')} />
           )}
           {preview?.kind === 'video' && <VideoPreview uri={preview.uri} />}
           {preview?.kind === 'text' && (
             <ScrollView contentContainerStyle={styles.notice}>
+              {preview.truncated && <Text style={styles.detail}>Vista parcial · primer MiB del archivo.</Text>}
               <Text selectable style={styles.textPreview}>{preview.text || 'Archivo de texto vacío.'}</Text>
             </ScrollView>
           )}

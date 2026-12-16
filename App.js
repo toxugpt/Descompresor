@@ -23,6 +23,7 @@ import {
 } from './archiveStorage';
 import extractionUtils from './extractionUtils';
 import ArchivePreview from './ArchivePreview';
+import { pickArchiveForPreview } from './previewSource';
 
 const { getArchiveExtension } = extractionUtils;
 
@@ -82,7 +83,7 @@ export default function App() {
   const [passwordInput, setPasswordInput] = useState('');
   const passwordResponse = useRef(/** @type {((password: string|null) => void)|null} */ (null));
   const [preview, setPreview] = useState(
-    /** @type {{asset: import('expo-document-picker').DocumentPickerAsset, format: 'zip'|'rar'}|null} */ (null)
+    /** @type {{asset: import('./previewSource').PreviewSource, format: 'zip'|'rar'}|null} */ (null)
   );
   const [extractionLocation, setExtractionLocation] = useState('');
   const currentMode = MODES[mode];
@@ -165,7 +166,24 @@ export default function App() {
       detail: currentMode.description,
     });
     let assets = /** @type {import('expo-document-picker').DocumentPickerAsset[]} */ ([]);
+    /** @type {import('./previewSource').PreviewSource|null} */
+    let pendingPreview = null;
     try {
+      if (mode === 'preview') {
+        pendingPreview = await pickArchiveForPreview(controller.signal);
+        if (!pendingPreview) {
+          setStatus({ type: 'idle', title: 'Operación cancelada', detail: 'No se seleccionó ningún archivo.' });
+          return;
+        }
+        const extension = getArchiveExtension(pendingPreview.name);
+        if (!['zip', 'cbz', 'rar', 'cbr'].includes(extension)) {
+          throw new Error('Selecciona un archivo ZIP, CBZ, RAR o CBR.');
+        }
+        setPreview({ asset: pendingPreview, format: ['zip', 'cbz'].includes(extension) ? 'zip' : 'rar' });
+        pendingPreview = null;
+        setStatus(INITIAL_STATUS);
+        return;
+      }
       const selection = await DocumentPicker.getDocumentAsync({
         type: '*/*',
         multiple: mode === 'compress',
@@ -195,12 +213,6 @@ export default function App() {
         const format = ['zip', 'cbz'].includes(extension) ? 'zip' : 'rar';
         if (!['zip', 'cbz', 'rar', 'cbr'].includes(extension)) {
           throw new Error('Selecciona un archivo ZIP, CBZ, RAR o CBR.');
-        }
-        if (mode === 'preview') {
-          setPreview({ asset, format });
-          assets = [];
-          setStatus(INITIAL_STATUS);
-          return;
         }
         setStatus({ type: 'working', title: 'Preparando extracción', detail: asset.name });
         let lastProgressUpdate = Date.now();
@@ -242,6 +254,7 @@ export default function App() {
           detail: getErrorMessage(error),
         });
     } finally {
+      if (pendingPreview) await pendingPreview.release().catch(() => undefined);
       removePickerCopies(assets);
       setExtractionLocation('');
       operation.current = null;

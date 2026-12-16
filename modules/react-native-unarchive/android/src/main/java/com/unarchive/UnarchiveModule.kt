@@ -1,6 +1,8 @@
 package com.unarchive
 
 import android.content.Intent
+import android.net.Uri
+import android.util.Base64
 import android.os.Build
 import com.facebook.react.bridge.Promise
 import com.facebook.react.bridge.ReactApplicationContext
@@ -12,6 +14,7 @@ import net.sf.sevenzipjbinding.IArchiveExtractCallback
 import net.sf.sevenzipjbinding.IArchiveOpenCallback
 import net.sf.sevenzipjbinding.ICryptoGetTextPassword
 import net.sf.sevenzipjbinding.IInArchive
+import net.sf.sevenzipjbinding.IInStream
 import net.sf.sevenzipjbinding.ISequentialOutStream
 import net.sf.sevenzipjbinding.PropID
 import net.sf.sevenzipjbinding.SevenZip
@@ -36,6 +39,8 @@ class UnarchiveModule(private val context: ReactApplicationContext) : NativeUnar
     private const val MAX_JS_INTEGER = 9_007_199_254_740_991L
     private const val MAX_DICTIONARY = 128L * 1024 * 1024
     private const val MAX_ENTRIES = 4096
+    private const val MAX_PREVIEW_ENTRIES = 16384
+    private const val MAX_TEXT_PREFIX = 1024L * 1024
     private val stageName = Regex("descompresor-[0-9a-f-]{36}")
     private val visibleName = Regex("En curso [0-9a-f-]{36}")
     private val invalidPart = Regex("""[<>:"|?*\p{Cc}]""")
@@ -47,6 +52,7 @@ class UnarchiveModule(private val context: ReactApplicationContext) : NativeUnar
   @Volatile private var entryName = ""
   @Volatile private var completed = 0
   private val executor = Executors.newSingleThreadExecutor()
+  private var previewSource: PreviewArchiveSource? = null
 
   override fun getName() = NAME
 
@@ -93,6 +99,53 @@ class UnarchiveModule(private val context: ReactApplicationContext) : NativeUnar
     if (cancelled.get() || ExtractionService.expired) throw SevenZipException("Extracción cancelada.")
   }
 
+  override fun pickPreviewSource(promise: Promise) {
+    promise.reject("PREVIEW_SOURCE", "Usa el selector de archivos de Android.")
+  }
+
+  override fun openPreviewSource(uri: String, promise: Promise) {
+    cancelled.set(false)
+    executor.execute {
+      try {
+        previewSource?.close()
+        previewSource = null
+        val source = PreviewArchiveSource.open(context, Uri.parse(uri), ::ensureActive)
+        previewSource = source
+        promise.resolve(source.size.toDouble())
+      } catch (error: Exception) {
+        promise.reject("PREVIEW_SOURCE", error.message ?: "No se pudo abrir el comprimido.", error)
+      }
+    }
+  }
+
+  override fun readPreviewSource(offset: Double, length: Double, promise: Promise) {
+    executor.execute {
+      try {
+        val source = previewSource ?: error("No hay un comprimido abierto.")
+        require(offset in 0.0..source.size.toDouble() && offset % 1.0 == 0.0 &&
+          length in 0.0..MAX_PREVIEW_READ.toDouble() && length % 1.0 == 0.0 &&
+          length <= source.size - offset) { "El comprimido referencia una posición inválida." }
+        val data = source.readAt(offset.toLong(), length.toInt())
+        promise.resolve(Base64.encodeToString(data, Base64.NO_WRAP))
+      } catch (error: Exception) {
+        promise.reject("PREVIEW_READ", error.message ?: "No se pudo leer el comprimido.", error)
+      }
+    }
+  }
+
+  override fun closePreviewSource(promise: Promise) {
+    executor.execute {
+      val source = previewSource
+      previewSource = null
+      try {
+        source?.close()
+        promise.resolve(null)
+      } catch (error: Exception) {
+        promise.reject("PREVIEW_CLOSE", "No se pudo cerrar el archivo temporal.")
+      }
+    }
+  }
+
   private fun runArchive(archivePath: String, password: String, promise: Promise, run: (IInArchive) -> Any) {
     if (!active.compareAndSet(false, true)) {
       promise.reject("RAR_BUSY", "Ya hay una operación RAR en curso.")
@@ -105,13 +158,21 @@ class UnarchiveModule(private val context: ReactApplicationContext) : NativeUnar
     executor.execute {
       val result = try {
         require(password.length <= 127 && '\u0000' !in password) { "La contraseña contiene caracteres no admitidos o es demasiado larga." }
-        val cache = context.cacheDir.canonicalFile
-        val source = File(archivePath).canonicalFile
-        require(source.isFile && source.length() in 1..MAX_JS_INTEGER &&
-          source.path.startsWith(File(cache, "DocumentPicker").path + File.separator)) {
-          "Se necesita una copia local válida del archivo RAR."
+        val value = if (archivePath == PREVIEW_SESSION) {
+          val input = previewSource ?: error("No hay un comprimido abierto.")
+          withArchive(input, password, run)
+        } else {
+          val cache = context.cacheDir.canonicalFile
+          val source = File(archivePath).canonicalFile
+          require(source.isFile && source.length() in 1..MAX_JS_INTEGER &&
+            source.path.startsWith(File(cache, "DocumentPicker").path + File.separator)) {
+            "Se necesita una copia local válida del archivo RAR."
+          }
+          RandomAccessFile(source, "r").use { file ->
+            withArchive(RandomAccessFileInStream(file), password, run)
+          }
         }
-        Result.success(withArchive(source, password, run))
+        Result.success(value)
       } catch (error: Exception) {
         Result.failure(error)
       } finally {
@@ -130,7 +191,7 @@ class UnarchiveModule(private val context: ReactApplicationContext) : NativeUnar
   override fun inspect(archivePath: String, password: String, promise: Promise) =
     runArchive(archivePath, password, promise) { archive ->
       val result = JSONArray()
-      readEntries(archive).forEach { entry ->
+      readEntries(archive, archivePath == PREVIEW_SESSION).forEach { entry ->
         result.put(JSONObject().put("id", entry.index).put("name", entry.path)
           .put("directory", entry.directory).put("size", entry.size).put("encrypted", entry.encrypted))
       }
@@ -138,26 +199,32 @@ class UnarchiveModule(private val context: ReactApplicationContext) : NativeUnar
     }
 
   override fun unarchive(archivePath: String, outputPath: String, maximumBytes: Double, password: String,
-                         entryIndex: Double, visiblePath: String, promise: Promise) =
+                         entryIndex: Double, visiblePath: String, prefixBytes: Double, promise: Promise) =
     runArchive(archivePath, password, promise) { archive ->
+      val preview = entryIndex >= 0
+      require(archivePath != PREVIEW_SESSION || (preview && visiblePath.isEmpty())) {
+        "El acceso directo está reservado para la vista previa."
+      }
+      require(prefixBytes in 0.0..MAX_TEXT_PREFIX.toDouble() && prefixBytes % 1.0 == 0.0 &&
+        (prefixBytes == 0.0 || (preview && visiblePath.isEmpty()))) { "El extracto solicitado no es válido." }
       val cache = context.cacheDir.canonicalFile
       val output = File(outputPath).canonicalFile
       val staging = output.parentFile ?: error("Carpeta temporal inválida.")
       require(staging.parentFile == cache && stageName.matches(staging.name) &&
         output.name == "resultado" && maximumBytes in 1.0..MAX_JS_INTEGER.toDouble() &&
-        maximumBytes % 1.0 == 0.0 && entryIndex in -1.0..MAX_ENTRIES.toDouble() && entryIndex % 1.0 == 0.0 &&
+        maximumBytes % 1.0 == 0.0 && entryIndex >= -1.0 && entryIndex < MAX_PREVIEW_ENTRIES && entryIndex % 1.0 == 0.0 &&
         output.mkdir()) { "No se pudo reservar una carpeta temporal para el RAR." }
       val visible = if (visiblePath.isEmpty()) null else File(visiblePath).canonicalFile.also {
         val root = File(context.filesDir, "Extracciones").canonicalFile
         require(root.parentFile == context.filesDir.canonicalFile && it.isDirectory &&
           it.parentFile == root && visibleName.matches(it.name)) { "La carpeta visible no es válida." }
       }
-      val entries = readEntries(archive)
+      val entries = readEntries(archive, preview)
       val selected = if (entryIndex < 0) entries else listOf(
         entries.getOrNull(entryIndex.toInt())?.takeUnless { it.directory }
           ?: error("No se encontró el archivo en el RAR.")
       )
-      extract(archive, selected, output, visible, maximumBytes.toLong(), password)
+      extract(archive, selected, output, visible, maximumBytes.toLong(), password, prefixBytes.toLong())
     }
 
   private data class PathRecord(val path: String, val directory: Boolean, val explicit: Boolean)
@@ -168,7 +235,7 @@ class UnarchiveModule(private val context: ReactApplicationContext) : NativeUnar
     val code = if (required) "RAR_PASSWORD_REQUIRED" else "RAR_WRONG_PASSWORD"
   }
 
-  private fun validatePath(name: String, directory: Boolean, paths: MutableMap<String, PathRecord>): String {
+  private fun validatePath(name: String, directory: Boolean, paths: MutableMap<String, PathRecord>, maxEntries: Int): String {
     val normalizedPath = name.replace('\\', '/')
     val path = if (directory) normalizedPath.removeSuffix("/") else normalizedPath
     val parts = path.split('/')
@@ -186,7 +253,7 @@ class UnarchiveModule(private val context: ReactApplicationContext) : NativeUnar
         "El RAR contiene rutas duplicadas o incompatibles."
       }
       paths[key] = PathRecord(part, isDirectory, explicit || old?.explicit == true)
-      require(paths.size <= MAX_ENTRIES * 2) { "El RAR crea demasiadas rutas." }
+      require(paths.size <= maxEntries * 2) { "El RAR crea demasiadas rutas." }
     }
     return path
   }
@@ -199,52 +266,53 @@ class UnarchiveModule(private val context: ReactApplicationContext) : NativeUnar
     return destination
   }
 
-  private fun <T> withArchive(source: File, password: String, run: (IInArchive) -> T): T {
-    RandomAccessFile(source, "r").use { file ->
-      val signature = ByteArray(8).also(file::readFully)
-      val prefix = byteArrayOf(0x52, 0x61, 0x72, 0x21, 0x1a, 0x07)
-      require(signature.copyOf(prefix.size).contentEquals(prefix)) { "El contenido no es un archivo RAR." }
-      val format = when {
-        signature[6] == 0.toByte() -> ArchiveFormat.RAR
-        signature[6] == 1.toByte() && signature[7] == 0.toByte() -> ArchiveFormat.RAR5
-        else -> error("El contenido no es un archivo RAR.")
-      }
-      file.seek(0)
-      var openingAskedForPassword = false
-      val archive = try {
-        SevenZip.openInArchive(format, RandomAccessFileInStream(file),
-          object : IArchiveOpenCallback, ICryptoGetTextPassword {
-            override fun setTotal(files: Long?, bytes: Long?) = Unit
-            override fun setCompleted(files: Long?, bytes: Long?) = ensureActive()
-            override fun cryptoGetTextPassword(): String {
-              ensureActive()
-              openingAskedForPassword = true
-              if (password.isEmpty()) throw SevenZipException("El RAR necesita una contraseña.")
-              return password
-            }
-          })
-      } catch (error: SevenZipException) {
-        if (openingAskedForPassword && !cancelled.get()) throw RarPasswordException(password.isEmpty())
-        throw error
-      }
-      try {
-        return run(archive)
-      } finally {
-        archive.close()
-      }
+  private fun <T> withArchive(input: IInStream, password: String, run: (IInArchive) -> T): T {
+    input.seek(0, IInStream.SEEK_SET)
+    val signature = ByteArray(8)
+    require(input.read(signature) == signature.size) { "El contenido no es un archivo RAR." }
+    val prefix = byteArrayOf(0x52, 0x61, 0x72, 0x21, 0x1a, 0x07)
+    require(signature.copyOf(prefix.size).contentEquals(prefix)) { "El contenido no es un archivo RAR." }
+    val format = when {
+      signature[6] == 0.toByte() -> ArchiveFormat.RAR
+      signature[6] == 1.toByte() && signature[7] == 0.toByte() -> ArchiveFormat.RAR5
+      else -> error("El contenido no es un archivo RAR.")
+    }
+    input.seek(0, IInStream.SEEK_SET)
+    var openingAskedForPassword = false
+    val archive = try {
+      SevenZip.openInArchive(format, input,
+        object : IArchiveOpenCallback, ICryptoGetTextPassword {
+          override fun setTotal(files: Long?, bytes: Long?) = Unit
+          override fun setCompleted(files: Long?, bytes: Long?) = ensureActive()
+          override fun cryptoGetTextPassword(): String {
+            ensureActive()
+            openingAskedForPassword = true
+            if (password.isEmpty()) throw SevenZipException("El RAR necesita una contraseña.")
+            return password
+          }
+        })
+    } catch (error: SevenZipException) {
+      if (openingAskedForPassword && !cancelled.get()) throw RarPasswordException(password.isEmpty())
+      throw error
+    }
+    try {
+      return run(archive)
+    } finally {
+      archive.close()
     }
   }
 
-  private fun readEntries(archive: IInArchive): List<Entry> {
+  private fun readEntries(archive: IInArchive, preview: Boolean): List<Entry> {
     val count = archive.numberOfItems
-    require(count in 0..MAX_ENTRIES) { "El RAR contiene demasiadas entradas." }
+    val maxEntries = if (preview) MAX_PREVIEW_ENTRIES else MAX_ENTRIES
+    require(count in 0..maxEntries) { "El RAR contiene demasiadas entradas." }
     val paths = mutableMapOf<String, PathRecord>()
     return (0 until count).map { index ->
       ensureActive()
       val directory = archive.getProperty(index, PropID.IS_FOLDER) == true
       val name = archive.getProperty(index, PropID.PATH) as? String ?: error("El RAR contiene una entrada sin nombre.")
       val dictionary = (archive.getProperty(index, PropID.DICTIONARY_SIZE) as? Number)?.toLong()
-      require(dictionary == null || dictionary in 0..MAX_DICTIONARY) { "El diccionario del RAR es demasiado grande." }
+      if (!preview) checkDictionary(dictionary)
       val type = ((archive.getProperty(index, PropID.POSIX_ATTRIB) as? Number)?.toInt() ?: 0) and 0xF000
       require((type == 0 || type == if (directory) 0x4000 else 0x8000) &&
         listOf(PropID.SYM_LINK, PropID.HARD_LINK, PropID.COPY_LINK).none {
@@ -254,22 +322,29 @@ class UnarchiveModule(private val context: ReactApplicationContext) : NativeUnar
       val size = if (directory) 0 else (archive.getProperty(index, PropID.SIZE) as? Number)?.toLong()
         ?: error("El RAR contiene una entrada sin tamaño.")
       require(size in 0..MAX_JS_INTEGER) { "Una entrada del RAR tiene un tamaño inválido." }
-      Entry(index, validatePath(name, directory, paths), directory, size, encrypted)
+      Entry(index, validatePath(name, directory, paths, maxEntries), directory, size, encrypted)
     }
+  }
+
+  private fun checkDictionary(dictionary: Long?) {
+    require(dictionary == null || dictionary in 0..MAX_DICTIONARY) { "El diccionario del RAR es demasiado grande." }
   }
 
   private fun makeDirectory(directory: File) {
     require(directory.mkdirs() || directory.isDirectory) { "No se pudo crear una carpeta del RAR." }
   }
 
-  private fun extract(archive: IInArchive, entries: List<Entry>, output: File, visible: File?, limit: Long, password: String): Int {
+  private fun extract(archive: IInArchive, entries: List<Entry>, output: File, visible: File?, limit: Long, password: String, prefixBytes: Long): Int {
+    val requestedPrefix = if (prefixBytes > 0) entries.single().takeIf { prefixBytes < it.size } else null
     var declared = 0L
     val files = linkedMapOf<Int, Entry>()
     for (entry in entries) {
       ensureActive()
       if (entry.encrypted && password.isEmpty()) throw RarPasswordException(required = true)
-      require(entry.size in 0..(limit - declared)) { "La extracción supera el límite de espacio disponible." }
-      declared += entry.size
+      checkDictionary((archive.getProperty(entry.index, PropID.DICTIONARY_SIZE) as? Number)?.toLong())
+      val byteCount = if (requestedPrefix != null) prefixBytes else entry.size
+      require(byteCount in 0..(limit - declared)) { "La extracción supera el límite de espacio disponible." }
+      declared += byteCount
       if (entry.directory) {
         makeDirectory(contained(visible ?: output, entry.path))
         completed++
@@ -281,9 +356,11 @@ class UnarchiveModule(private val context: ReactApplicationContext) : NativeUnar
     if (files.isEmpty()) return 0
     var processed = 0
     var entryBytes = 0L
+    var storedBytes = 0L
     var current: Entry? = null
     var stream: FileOutputStream? = null
     var passwordRejected = false
+    var prefixReached = false
     var lastPercent = -1
     try {
       archive.extract(files.keys.toIntArray(), false, object : IArchiveExtractCallback, ICryptoGetTextPassword {
@@ -313,14 +390,22 @@ class UnarchiveModule(private val context: ReactApplicationContext) : NativeUnar
           current = entry
           entryName = entry.path
           entryBytes = 0
+          storedBytes = 0
           return ISequentialOutStream { data ->
             ensureActive()
-            if (data.size.toLong() > entry.size - entryBytes || data.size.toLong() > limit - written.get()) {
+            val count = if (requestedPrefix != null) minOf(data.size.toLong(), prefixBytes - storedBytes).toInt() else data.size
+            if (data.size.toLong() > entry.size - entryBytes || count.toLong() > limit - written.get()) {
               throw SevenZipException("El tamaño real del RAR excede el límite permitido.")
             }
-            outputStream.write(data)
+            outputStream.write(data, 0, count)
             entryBytes += data.size
-            val bytes = written.addAndGet(data.size.toLong())
+            storedBytes += count
+            val bytes = written.addAndGet(count.toLong())
+            // Encrypted entries still reach the checksum so a bad password cannot produce a preview.
+            if (requestedPrefix != null && storedBytes == prefixBytes && !entry.encrypted) {
+              prefixReached = true
+              throw SevenZipException("Extracto listo.")
+            }
             if (visible != null && declared > 0) {
               val percent = (bytes.toDouble() / declared * 100).toInt().coerceIn(0, 99)
               if (lastPercent != percent) {
@@ -358,6 +443,7 @@ class UnarchiveModule(private val context: ReactApplicationContext) : NativeUnar
         }
       })
     } catch (error: SevenZipException) {
+      if (prefixReached && !cancelled.get()) return 1
       if (passwordRejected && !cancelled.get()) throw RarPasswordException(password.isEmpty())
       throw error
     } finally {

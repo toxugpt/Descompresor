@@ -1,10 +1,14 @@
 import { TurboModuleRegistry, type TurboModule } from 'react-native';
 
 export interface Spec extends TurboModule {
+  pickPreviewSource(): Promise<string>;
+  openPreviewSource(uri: string): Promise<number>;
+  readPreviewSource(offset: number, length: number): Promise<string>;
+  closePreviewSource(): Promise<void>;
   inspect(archivePath: string, password: string): Promise<string>;
   unarchive(
     archivePath: string, outputPath: string, maximumBytes: number,
-    password: string, entryIndex: number, visiblePath: string
+    password: string, entryIndex: number, visiblePath: string, prefixBytes: number
   ): Promise<number>;
   cancelUnarchive(): Promise<void>;
   extractionProgress(): Promise<string>;

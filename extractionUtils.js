@@ -1,4 +1,6 @@
 const MAX_ENTRIES = 4096;
+const MAX_PREVIEW_ENTRIES = 16384;
+const TEXT_PREVIEW_BYTES = 1024 * 1024;
 const MAX_PATH_DEPTH = 24;
 const MAX_PATH_BYTES = 1024;
 const CHUNK_BYTES = 64 * 1024;
@@ -55,7 +57,9 @@ function pathKey(component) {
 }
 
 class EntryPaths {
-  constructor() {
+  /** @param {number} [maxEntries] */
+  constructor(maxEntries = MAX_ENTRIES) {
+    this.maxEntries = maxEntries;
     /** @type {Map<string, {original: string, directory: boolean, explicit: boolean}>} */
     this.entries = new Map();
     this.count = 0;
@@ -63,7 +67,7 @@ class EntryPaths {
 
   /** @param {string} name @param {boolean} directory */
   add(name, directory) {
-    if (++this.count > MAX_ENTRIES) throw new Error('El archivo contiene demasiadas entradas.');
+    if (++this.count > this.maxEntries) throw new Error('El archivo contiene demasiadas entradas.');
     const parts = getEntryPath(name, directory);
     let key = '';
     for (const [index, original] of parts.entries()) {
@@ -78,7 +82,7 @@ class EntryPaths {
         throw new Error('El archivo contiene rutas duplicadas o incompatibles.');
       }
       this.entries.set(key, { original, directory: isDirectory, explicit: explicit || !!previous?.explicit });
-      if (this.entries.size > MAX_ENTRIES * 2) throw new Error('El archivo crea demasiadas rutas.');
+      if (this.entries.size > this.maxEntries * 2) throw new Error('El archivo crea demasiadas rutas.');
     }
     return parts;
   }
@@ -102,6 +106,8 @@ module.exports = {
   DISK_RESERVE_BYTES,
   EntryPaths,
   MAX_ENTRIES,
+  MAX_PREVIEW_ENTRIES,
+  TEXT_PREVIEW_BYTES,
   checkSize,
   getArchiveExtension,
   getOutputLimit,

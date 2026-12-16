@@ -126,5 +126,32 @@ test('la vista previa lee el índice y abre solo la entrada elegida', async () =
   assert.equal(Buffer.concat(chunks).toString(), 'segundo');
   await assert.rejects(previewZipEntry(arrayReader(zip), entries[2].id, 6, signal, async () => {
     assert.fail('La entrada excede el presupuesto de previsualización');
-  }), /límite de la vista previa/);
+  }), /espacio libre/);
+});
+
+
+test('muestra el comienzo de un texto que supera el presupuesto de previsualización completa', async () => {
+  const { previewZipEntry } = require('../zipArchives.js');
+  const content = Buffer.from('Primeras líneas del documento.\n'.repeat(12000));
+  const zip = await makeZip([{ name: 'grande.txt', source: arrayReader(content) }]);
+  const chunks = [];
+  await previewZipEntry(arrayReader(zip), 0, 64, new AbortController().signal,
+    async (chunk) => chunks.push(Buffer.from(chunk)), 64);
+  assert.deepEqual(Buffer.concat(chunks), content.subarray(0, 64));
+});
+
+test('la vista previa puede listar más entradas que una extracción completa', async () => {
+  const { inspectZip } = require('../zipArchives.js');
+  const { Uint8ArrayWriter, ZipWriter } = require('@zip.js/zip.js/index-native.cjs');
+  const writer = new ZipWriter(new Uint8ArrayWriter());
+  for (let index = 0; index <= 4096; index++) {
+    await writer.add(`carpeta-${index}/`, undefined, { directory: true });
+  }
+  const bytes = await writer.close();
+  const controller = new AbortController();
+  const entries = await inspectZip(arrayReader(bytes), controller.signal);
+  assert.equal(entries.length, 4097);
+  await assert.rejects(extractZip(arrayReader(bytes), 1024, controller.signal, async () => {
+    assert.fail('No debe publicar entradas de un índice fuera del límite de extracción.');
+  }), /demasiadas entradas/);
 });

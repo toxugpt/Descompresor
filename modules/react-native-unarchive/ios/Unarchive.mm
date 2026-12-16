@@ -1,8 +1,10 @@
 #import "Unarchive.h"
+#import "PreviewArchiveSource.h"
 #import <BackgroundTasks/BackgroundTasks.h>
 #import <UIKit/UIKit.h>
 #import <UnrarKit/UnrarKit.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cerrno>
 #include <cmath>
@@ -17,6 +19,8 @@ namespace {
 constexpr uint64_t MaxJSInteger = 9007199254740991ULL;
 constexpr unsigned MaxDictionaryKiB = 128 * 1024;
 constexpr unsigned MaxEntries = 4096;
+constexpr unsigned MaxPreviewEntries = 16384;
+constexpr uint64_t MaxTextPrefix = 1024 * 1024;
 
 struct ExtractState {
   std::atomic_bool *cancelled;
@@ -26,12 +30,16 @@ struct ExtractState {
   uint64_t limit;
   NSData *password;
   void (^setEntryName)(NSString *) = nil;
+  uint64_t prefixBytes = 0;
+  bool prefixReached = false;
+  bool verifyEntireEntry = false;
   bool askedForPassword = false;
   bool passwordError = false;
   bool writeFailed = false;
   uint64_t total = 0;
   uint64_t expected = 0;
   uint64_t written = 0;
+  uint64_t stored = 0;
   int descriptor = -1;
 };
 
@@ -49,12 +57,14 @@ int CALLBACK receiveRarData(UINT message, LPARAM userData, LPARAM data, LPARAM l
   }
   if (message != UCM_PROCESSDATA || length < 0 || state.descriptor < 0) return -1;
   uint64_t size = static_cast<uint64_t>(length);
-  if (size > state.expected - state.written || size > state.limit - state.total) {
+  uint64_t toStore = state.prefixBytes ? std::min(size, state.prefixBytes - state.stored) : size;
+  if (size > state.expected - state.written || toStore > state.limit - state.total) {
     state.writeFailed = true;
     return -1;
   }
 
   auto *buffer = reinterpret_cast<const char *>(data);
+  length = static_cast<LPARAM>(toStore);
   while (length > 0) {
     auto written = write(state.descriptor, buffer, length);
     if (written < 0 && errno == EINTR) continue;
@@ -66,8 +76,13 @@ int CALLBACK receiveRarData(UINT message, LPARAM userData, LPARAM data, LPARAM l
     length -= written;
   }
   state.written += size;
-  state.total += size;
+  state.stored += toStore;
+  state.total += toStore;
   state.progress->store(state.total);
+  if (!state.verifyEntireEntry && state.prefixBytes && state.stored == state.prefixBytes) {
+    state.prefixReached = true;
+    return -1;
+  }
   return 0;
 }
 
@@ -84,7 +99,7 @@ NSString *entryName(const RARHeaderDataEx &header) {
 }
 
 NSString *destinationForEntry(NSString *root, NSString *name, BOOL directory,
-                              NSMutableDictionary<NSString *, NSArray *> *paths) {
+                              NSMutableDictionary<NSString *, NSArray *> *paths, unsigned maxEntries) {
   if (!name.length) return nil;
   NSString *path = [name stringByReplacingOccurrencesOfString:@"\\" withString:@"/"];
   if (directory && [path hasSuffix:@"/"]) path = [path substringToIndex:path.length - 1];
@@ -110,7 +125,7 @@ NSString *destinationForEntry(NSString *root, NSString *name, BOOL directory,
     if (previous && (![previous[0] isEqualToString:part] || [previous[1] boolValue] != isDirectory ||
                      ([previous[2] boolValue] && isExplicit))) return nil;
     paths[key] = @[part, @(isDirectory), @(isExplicit || [previous[2] boolValue])];
-    if (paths.count > MaxEntries * 2) return nil;
+    if (paths.count > maxEntries * 2) return nil;
     destination = [destination stringByAppendingPathComponent:part];
   }
   NSString *resolved = [destination stringByResolvingSymlinksInPath];
@@ -118,7 +133,7 @@ NSString *destinationForEntry(NSString *root, NSString *name, BOOL directory,
 }
 
 NSNumber *processRar(NSString *source, NSString *output, NSString *visible, NSInteger selected,
-                     NSMutableArray *listing, ExtractState &state, NSString **message) {
+                     NSMutableArray *listing, unsigned maxEntries, ExtractState &state, NSString **message) {
   NSMutableData *archiveName = [[source dataUsingEncoding:NSUTF8StringEncoding] mutableCopy];
   // The UnRAR API takes a mutable, null-terminated filename.
   const char terminator = 0;
@@ -153,7 +168,7 @@ NSNumber *processRar(NSString *source, NSString *output, NSString *visible, NSIn
         }
         return @(files);
       }
-      if (result != ERAR_SUCCESS || ++entries > MaxEntries) {
+      if (result != ERAR_SUCCESS || ++entries > maxEntries) {
         state.passwordError = result == ERAR_BAD_PASSWORD || result == ERAR_MISSING_PASSWORD;
         *message = @"El índice del RAR está dañado o tiene demasiadas entradas.";
         break;
@@ -164,11 +179,11 @@ NSNumber *processRar(NSString *source, NSString *output, NSString *visible, NSIn
       unsigned type = header.HostOS == 3 ? header.FileAttr & 0170000 : 0;
       if ((header.Flags & (RHDF_SPLITBEFORE | RHDF_SPLITAFTER)) ||
           header.RedirType || (type && type != (directory ? 0040000 : 0100000)) ||
-          header.DictSize > MaxDictionaryKiB) {
+          (!listing && (selected < 0 || selected == entries - 1) && header.DictSize > MaxDictionaryKiB)) {
         *message = @"El RAR contiene enlaces, archivos especiales o un diccionario demasiado grande.";
         break;
       }
-      NSString *destination = destinationForEntry(output, entryName(header), directory, paths);
+      NSString *destination = destinationForEntry(output, entryName(header), directory, paths, maxEntries);
       if (!destination) {
         *message = @"El RAR contiene rutas no admitidas o duplicadas.";
         break;
@@ -215,8 +230,12 @@ NSNumber *processRar(NSString *source, NSString *output, NSString *visible, NSIn
       }
 
       state.expected = size;
+      if (state.prefixBytes >= size) state.prefixBytes = 0;
       state.written = 0;
-      if (state.expected > state.limit - state.total) {
+      state.stored = 0;
+      // A protected entry must reach the checksum even when only a prefix is kept.
+      state.verifyEntireEntry = encrypted;
+      if ((state.prefixBytes ? state.prefixBytes : state.expected) > state.limit - state.total) {
         *message = @"La extracción supera el límite de espacio disponible.";
         break;
       }
@@ -229,6 +248,10 @@ NSNumber *processRar(NSString *source, NSString *output, NSString *visible, NSIn
       result = RARProcessFile(archive, RAR_TEST, nullptr, nullptr);
       int closeResult = close(state.descriptor);
       state.descriptor = -1;
+      if (state.prefixReached && closeResult == 0 && !state.cancelled->load()) {
+        RARCloseArchive(archive);
+        return @1;
+      }
       if (result != ERAR_SUCCESS || closeResult != 0 || state.written != state.expected) {
         state.passwordError = !state.writeFailed && closeResult == 0 &&
           (result == ERAR_BAD_PASSWORD || result == ERAR_MISSING_PASSWORD || (encrypted && result == ERAR_BAD_DATA));
@@ -243,6 +266,10 @@ NSNumber *processRar(NSString *source, NSString *output, NSString *visible, NSIn
       }
       files++;
       state.completed->fetch_add(1);
+      if (selected >= 0) {
+        RARCloseArchive(archive);
+        return @1;
+      }
     }
   }
   RARCloseArchive(archive);
@@ -265,6 +292,7 @@ NSNumber *processRar(NSString *source, NSString *output, NSString *visible, NSIn
   NSString *_requestIdentifier;
   BGTask *_continuedTask;
   dispatch_source_t _progressTimer;
+  PreviewArchiveSource *_previewSource;
 }
 
 RCT_EXPORT_MODULE(Unarchive)
@@ -277,6 +305,7 @@ RCT_EXPORT_MODULE(Unarchive)
     _progress.store(0);
     _completed.store(0);
     _backgroundToken = UIBackgroundTaskInvalid;
+    _previewSource = [[PreviewArchiveSource alloc] init];
   }
   return self;
 }
@@ -287,6 +316,7 @@ RCT_EXPORT_MODULE(Unarchive)
             password:(NSString *)password
           entryIndex:(double)entryIndex
          visiblePath:(NSString *)visiblePath
+        prefixBytes:(double)prefixBytes
              resolve:(RCTPromiseResolveBlock)resolve
               reject:(RCTPromiseRejectBlock)reject {
   bool idle = false;
@@ -303,24 +333,28 @@ RCT_EXPORT_MODULE(Unarchive)
       NSFileManager *manager = NSFileManager.defaultManager;
       NSString *cache = [[NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES)
                           firstObject] stringByResolvingSymlinksInPath];
-      NSString *source = [archivePath stringByResolvingSymlinksInPath];
+      BOOL directPreview = [archivePath isEqualToString:@"preview-session"];
+      NSURL *selectedURL = directPreview ? self->_previewSource.fileURL : nil;
+      NSString *source = [(directPreview ? selectedURL.path : archivePath) stringByResolvingSymlinksInPath];
+      unsigned maxEntries = directPreview || entryIndex >= 0 ? MaxPreviewEntries : MaxEntries;
       NSString *message = @"No se pudo procesar el archivo RAR.";
       id value = nil;
       NSData *passwordBytes = [password dataUsingEncoding:NSUTF32LittleEndianStringEncoding];
       BOOL passwordError = NO;
-      NSDictionary *attributes = [manager attributesOfItemAtPath:source error:nullptr];
+      NSDictionary *attributes = source ? [manager attributesOfItemAtPath:source error:nullptr] : nil;
       uint64_t inputSize = [attributes[NSFileSize] unsignedLongLongValue];
       if (password.length > 127 ||
           [password rangeOfCharacterFromSet:[NSCharacterSet characterSetWithRange:NSMakeRange(0, 1)]].location != NSNotFound) {
         message = @"La contraseña contiene caracteres no admitidos o es demasiado larga.";
-      } else if (![source hasPrefix:[cache stringByAppendingString:@"/DocumentPicker/"]] ||
+      } else if ((!directPreview && ![source hasPrefix:[cache stringByAppendingString:@"/DocumentPicker/"]]) ||
+          (directPreview && (!selectedURL || (outputPath && (entryIndex < 0 || visiblePath.length)))) ||
           ![attributes[NSFileType] isEqualToString:NSFileTypeRegular] || !inputSize || inputSize > MaxJSInteger) {
         message = @"Se necesita una copia local válida del archivo RAR.";
       } else if (!outputPath) {
         auto listing = [NSMutableArray array];
         ExtractState state{&self->_cancelled, &self->_expired, &self->_progress, &self->_completed, 0, passwordBytes};
         NSString *indexRoot = [cache stringByAppendingPathComponent:@"descompresor-index"];
-        if (processRar(source, indexRoot, nil, -1, listing, state, &message)) {
+        if (processRar(source, indexRoot, nil, -1, listing, maxEntries, state, &message)) {
           NSData *data = [NSJSONSerialization dataWithJSONObject:listing options:0 error:nullptr];
           value = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
         }
@@ -342,13 +376,16 @@ RCT_EXPORT_MODULE(Unarchive)
         if (![[staging stringByDeletingLastPathComponent] isEqualToString:cache] || stageMatch.location == NSNotFound ||
             ![outputPath.lastPathComponent isEqualToString:@"resultado"] || !visibleValid ||
             !(maximumBytes >= 1 && maximumBytes <= MaxJSInteger && std::trunc(maximumBytes) == maximumBytes) ||
-            !(entryIndex >= -1 && entryIndex <= MaxEntries && std::trunc(entryIndex) == entryIndex) ||
+            !(entryIndex >= -1 && entryIndex < maxEntries && std::trunc(entryIndex) == entryIndex) ||
+            !(prefixBytes >= 0 && prefixBytes <= MaxTextPrefix && std::trunc(prefixBytes) == prefixBytes &&
+              (prefixBytes == 0 || (entryIndex >= 0 && !visible))) ||
             mkdir(output.fileSystemRepresentation, 0700) != 0) {
           message = @"No se pudo reservar una carpeta de extracción para el RAR.";
         } else {
           ExtractState state{&self->_cancelled, &self->_expired, &self->_progress, &self->_completed,
             static_cast<uint64_t>(maximumBytes), passwordBytes, ^(NSString *name) { self.currentEntryName = name; }};
-          value = processRar(source, output, visible, static_cast<NSInteger>(entryIndex), nil, state, &message);
+          state.prefixBytes = static_cast<uint64_t>(prefixBytes);
+          value = processRar(source, output, visible, static_cast<NSInteger>(entryIndex), nil, maxEntries, state, &message);
           passwordError = state.passwordError;
         }
       }
@@ -364,17 +401,35 @@ RCT_EXPORT_MODULE(Unarchive)
   });
 }
 
+- (void)pickPreviewSource:(RCTPromiseResolveBlock)resolve reject:(RCTPromiseRejectBlock)reject {
+  [_previewSource pick:resolve reject:reject];
+}
+
+- (void)openPreviewSource:(NSString *)uri resolve:(RCTPromiseResolveBlock)resolve reject:(RCTPromiseRejectBlock)reject {
+  reject(@"PREVIEW_SOURCE", @"Usa el selector de archivos de iOS.", nil);
+}
+
+- (void)readPreviewSource:(double)offset length:(double)length
+                  resolve:(RCTPromiseResolveBlock)resolve reject:(RCTPromiseRejectBlock)reject {
+  [_previewSource readOffset:offset length:length resolve:resolve reject:reject];
+}
+
+- (void)closePreviewSource:(RCTPromiseResolveBlock)resolve reject:(RCTPromiseRejectBlock)reject {
+  [_previewSource close:resolve];
+}
+
 - (void)inspect:(NSString *)archivePath password:(NSString *)password
         resolve:(RCTPromiseResolveBlock)resolve reject:(RCTPromiseRejectBlock)reject {
   [self runArchive:archivePath outputPath:nil maximumBytes:0 password:password entryIndex:-1
-       visiblePath:nil resolve:resolve reject:reject];
+       visiblePath:nil prefixBytes:0 resolve:resolve reject:reject];
 }
 
 - (void)unarchive:(NSString *)archivePath outputPath:(NSString *)outputPath
      maximumBytes:(double)maximumBytes password:(NSString *)password entryIndex:(double)entryIndex
-      visiblePath:(NSString *)visiblePath resolve:(RCTPromiseResolveBlock)resolve reject:(RCTPromiseRejectBlock)reject {
+      visiblePath:(NSString *)visiblePath prefixBytes:(double)prefixBytes
+          resolve:(RCTPromiseResolveBlock)resolve reject:(RCTPromiseRejectBlock)reject {
   [self runArchive:archivePath outputPath:outputPath maximumBytes:maximumBytes password:password entryIndex:entryIndex
-       visiblePath:visiblePath resolve:resolve reject:reject];
+       visiblePath:visiblePath prefixBytes:prefixBytes resolve:resolve reject:reject];
 }
 
 - (void)extractionProgress:(RCTPromiseResolveBlock)resolve reject:(RCTPromiseRejectBlock)reject {

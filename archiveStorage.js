@@ -2,6 +2,7 @@ import { randomUUID } from 'expo-crypto';
 import { Directory, File, FileMode, Paths } from 'expo-file-system';
 import utils from './extractionUtils.js';
 import { extractZip, inspectZip, previewZipEntry, writeZip } from './zipArchives.js';
+import { directArchiveReader } from './previewSource.js';
 
 const {
   CHUNK_BYTES, MAX_ENTRIES, checkSize, getOutputLimit, getSafeFileName, getSafeFolderName,
@@ -42,15 +43,15 @@ function createWorkspace() {
   return { id, directory };
 }
 
-/** @param {File} file */
-function fileReader(file) {
+/** @param {File} file @param {number} [maxRead] */
+function fileReader(file, maxRead = MAX_ZIP_READ_BYTES) {
   /** @type {ReturnType<File['open']> | undefined} */
   let handle;
   return {
     size: file.size,
     /** @param {number} offset @param {number} length */
     async readUint8Array(offset, length) {
-      checkSize(length, MAX_ZIP_READ_BYTES, 'El índice del ZIP excede el límite permitido.');
+      checkSize(length, maxRead, 'El índice del ZIP excede el límite permitido.');
       if (!Number.isSafeInteger(offset) || offset < 0 || offset > this.size) {
         throw new Error('El archivo referencia una posición inválida.');
       }
@@ -157,24 +158,35 @@ async function cancelNativeWithSignal(native, signal, run) {
   }
 }
 
+/** @typedef {{uri: string, direct?: boolean, size?: number}} ArchiveSource */
+
+/** @param {ArchiveSource} asset @param {AbortSignal} signal */
+async function openArchive(asset, signal) {
+  if (asset.direct) {
+    const native = await loadNative();
+    if (!native) throw new Error('Instala una compilación nativa para abrir esta vista previa.');
+    return { path: asset.uri, reader: directArchiveReader(native, asset.size, signal), native };
+  }
+  const file = new File(asset.uri);
+  checkArchive(file);
+  return { path: nativePath(file.uri), reader: fileReader(file, 16 * 1024 * 1024), native: await loadNative() };
+}
+
 /**
- * @param {{uri: string}} asset
+ * @param {ArchiveSource} asset
  * @param {'zip' | 'rar'} format
  * @param {AbortSignal} signal
  * @param {string} [password]
  * @returns {Promise<ArchiveEntry[]>}
  */
 export async function inspectSelectedArchive(asset, format, signal, password = '') {
-  const source = new File(asset.uri);
-  checkArchive(source);
-  if (format === 'rar') {
-    const native = await loadNative();
-    if (!native) throw new Error('Para abrir RAR instala una compilación nativa de Descompresor.');
-    const result = await cancelNativeWithSignal(native, signal, () => native.inspect(nativePath(source.uri), password));
-    return JSON.parse(result);
-  }
-  const reader = fileReader(source);
+  const { reader, path, native } = await openArchive(asset, signal);
   try {
+    if (format === 'rar') {
+      if (!native) throw new Error('Para abrir RAR instala una compilación nativa de Descompresor.');
+      const result = await cancelNativeWithSignal(native, signal, () => native.inspect(path, password));
+      return JSON.parse(result);
+    }
     return await inspectZip(reader, signal);
   } finally {
     reader.close();
@@ -352,44 +364,43 @@ export async function extractSelectedArchive(asset, format, signal, onProgress, 
 }
 
 /**
- * @param {{uri: string}} asset
+ * @param {ArchiveSource} asset
  * @param {'zip' | 'rar'} format
  * @param {ArchiveEntry} entry
- * @param {number} limit
  * @param {AbortSignal} signal
  * @param {string} [password]
+ * @param {number} [prefixBytes]
  */
-export async function prepareEntryPreview(asset, format, entry, limit, signal, password = '') {
-  const source = new File(asset.uri);
-  checkArchive(source);
-  limit = Math.min(limit, getOutputLimit(Paths.availableDiskSpace));
-  checkSize(entry.size, limit, 'El archivo supera el límite de la vista previa o el espacio libre.');
-  const { directory } = createWorkspace();
+export async function prepareEntryPreview(asset, format, entry, signal, password = '', prefixBytes = 0) {
+  const { reader, path, native } = await openArchive(asset, signal);
+  let work;
   try {
+    const limit = getOutputLimit(Paths.availableDiskSpace);
+    const previewSize = prefixBytes ? Math.min(entry.size, prefixBytes) : entry.size;
+    checkSize(previewSize, limit, 'No hay espacio libre para preparar este archivo.');
+    signal.throwIfAborted();
+    work = createWorkspace().directory;
     const parts = entry.name.split('/');
     let file;
     if (format === 'rar') {
-      const native = await loadNative();
       if (!native) throw new Error('Para abrir RAR instala una compilación nativa de Descompresor.');
-      const root = new Directory(directory, 'resultado');
+      const root = new Directory(work, 'resultado');
       await cancelNativeWithSignal(native, signal, () =>
-        native.unarchive(nativePath(source.uri), nativePath(root.uri), limit, password, entry.id, ''));
+        native.unarchive(path, nativePath(root.uri), limit, password, entry.id, '', prefixBytes));
       file = new File(root, ...parts);
     } else {
-      file = new File(directory, parts.at(-1));
-      const reader = fileReader(source);
-      try {
-        await writeTemporaryFile(file, signal, (write) => previewZipEntry(reader, entry.id, limit, signal, write));
-      } finally {
-        reader.close();
-      }
+      file = new File(work, parts.at(-1));
+      await writeTemporaryFile(file, signal, (write) => previewZipEntry(reader, entry.id, limit, signal, write, prefixBytes));
     }
     signal.throwIfAborted();
-    if (!file.exists || file.size !== entry.size) throw new Error('No se pudo completar la vista previa.');
-    return { file, dispose: () => removeTemporary(directory) };
+    if (!file.exists || file.size !== previewSize) throw new Error('No se pudo completar la vista previa.');
+    const directory = work;
+    return { file, truncated: previewSize < entry.size, dispose: () => removeTemporary(directory) };
   } catch (error) {
-    removeTemporary(directory);
+    if (work) removeTemporary(work);
     throw error;
+  } finally {
+    reader.close();
   }
 }
 

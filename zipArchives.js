@@ -1,7 +1,7 @@
 import { Reader, ZipReader, ZipWriter, configure } from '@zip.js/zip.js/index-native.js';
 import utils from './extractionUtils.js';
 
-const { CHUNK_BYTES, EntryPaths, checkSize } = utils;
+const { CHUNK_BYTES, EntryPaths, MAX_PREVIEW_ENTRIES, checkSize } = utils;
 configure({ chunkSize: CHUNK_BYTES, useWebWorkers: false, useCompressionStream: false });
 
 /** @typedef {{size: number, readUint8Array(offset: number, length: number): Promise<Uint8Array>}} ArchiveReader */
@@ -62,9 +62,9 @@ function openZip(source) {
   });
 }
 
-/** @param {ReturnType<typeof openZip>} reader @param {AbortSignal} signal */
-async function readEntries(reader, signal) {
-  const paths = new EntryPaths();
+/** @param {ReturnType<typeof openZip>} reader @param {AbortSignal} signal @param {number} [maxEntries] */
+async function readEntries(reader, signal, maxEntries) {
+  const paths = new EntryPaths(maxEntries);
   const entries = [];
   for await (const entry of reader.getEntriesGenerator({ signal })) {
     signal.throwIfAborted();
@@ -88,7 +88,7 @@ async function readEntries(reader, signal) {
 export async function inspectZip(source, signal) {
   const reader = openZip(source);
   try {
-    return (await readEntries(reader, signal)).map(({ info }) => info);
+    return (await readEntries(reader, signal, MAX_PREVIEW_ENTRIES)).map(({ info }) => info);
   } finally {
     await reader.close();
   }
@@ -121,15 +121,33 @@ async function writeVerifiedEntry(entry, signal, write, onProgress) {
  * @param {number} limit
  * @param {AbortSignal} signal
  * @param {(bytes: Uint8Array) => Promise<void>} write
+ * @param {number} [prefixBytes]
  */
-export async function previewZipEntry(source, id, limit, signal, write) {
+export async function previewZipEntry(source, id, limit, signal, write, prefixBytes = 0) {
   const reader = openZip(source);
   try {
-    const match = (await readEntries(reader, signal))[id];
+    const match = (await readEntries(reader, signal, MAX_PREVIEW_ENTRIES))[id];
     if (!match || match.entry.directory === true) throw new Error('No se encontró el archivo en el ZIP.');
     if (match.entry.encrypted) throw new Error('La vista previa de archivos ZIP cifrados no está disponible.');
-    checkSize(match.info.size, limit, 'El archivo supera el límite de la vista previa.');
-    await writeVerifiedEntry(match.entry, signal, write);
+    checkSize(prefixBytes, Number.MAX_SAFE_INTEGER, 'El extracto solicitado no es válido.');
+    const previewSize = prefixBytes ? Math.min(match.info.size, prefixBytes) : match.info.size;
+    checkSize(previewSize, limit, 'No hay espacio libre para preparar la vista previa.');
+    if (previewSize === match.info.size) {
+      await writeVerifiedEntry(match.entry, signal, write);
+    } else {
+      const prefixComplete = new Error('Extracto listo.');
+      let remaining = previewSize;
+      try {
+        await writeVerifiedEntry(match.entry, signal, async (bytes) => {
+          const part = bytes.subarray(0, remaining);
+          await write(part);
+          remaining -= part.length;
+          if (!remaining) throw prefixComplete;
+        });
+      } catch (error) {
+        if (error !== prefixComplete || signal.aborted) throw error;
+      }
+    }
   } finally {
     await reader.close();
   }

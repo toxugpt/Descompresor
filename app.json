@@ -24,7 +24,8 @@
           }
         }
       ],
-      "expo-video"
+      "expo-video",
+      "expo-image"
     ],
     "android": {
       "package": "com.toxugptprompt.Descompresor"
