@@ -1,5 +1,3 @@
-const MAX_INPUT_BYTES = 512 * 1024 * 1024;
-const MAX_OUTPUT_BYTES = 512 * 1024 * 1024;
 const MAX_ENTRIES = 4096;
 const MAX_PATH_DEPTH = 24;
 const MAX_PATH_BYTES = 1024;
@@ -91,15 +89,22 @@ function checkSize(size, maximum, message) {
   if (!Number.isSafeInteger(size) || size < 0 || size > maximum) throw new Error(message);
 }
 
+/** @param {number} freeBytes */
+function getOutputLimit(freeBytes) {
+  if (!Number.isSafeInteger(freeBytes) || freeBytes <= DISK_RESERVE_BYTES) {
+    throw new Error('No hay suficiente espacio libre.');
+  }
+  return freeBytes - DISK_RESERVE_BYTES;
+}
+
 module.exports = {
   CHUNK_BYTES,
   DISK_RESERVE_BYTES,
   EntryPaths,
   MAX_ENTRIES,
-  MAX_INPUT_BYTES,
-  MAX_OUTPUT_BYTES,
   checkSize,
   getArchiveExtension,
+  getOutputLimit,
   getSafeFileName,
   getSafeFolderName,
 };

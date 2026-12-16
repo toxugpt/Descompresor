@@ -3,6 +3,7 @@
 
 #include <atomic>
 #include <cerrno>
+#include <cmath>
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <cwchar>
@@ -11,7 +12,7 @@
 
 namespace {
 
-constexpr uint64_t MaxArchiveBytes = 512ULL * 1024 * 1024;
+constexpr uint64_t MaxJSInteger = 9007199254740991ULL;
 constexpr unsigned MaxDictionaryKiB = 128 * 1024;
 constexpr unsigned MaxEntries = 4096;
 
@@ -252,10 +253,10 @@ RCT_EXPORT_MODULE(Unarchive)
           [password rangeOfCharacterFromSet:[NSCharacterSet characterSetWithRange:NSMakeRange(0, 1)]].location != NSNotFound) {
         message = @"La contraseña contiene caracteres no admitidos o es demasiado larga.";
       } else if (![source hasPrefix:[cache stringByAppendingString:@"/DocumentPicker/"]] ||
-          ![attributes[NSFileType] isEqualToString:NSFileTypeRegular] || !inputSize || inputSize > MaxArchiveBytes ||
+          ![attributes[NSFileType] isEqualToString:NSFileTypeRegular] || !inputSize || inputSize > MaxJSInteger ||
           ![[staging stringByDeletingLastPathComponent] isEqualToString:cache] || stageMatch.location == NSNotFound ||
           ![outputPath.lastPathComponent isEqualToString:@"resultado"] ||
-          !(maximumBytes >= 1 && maximumBytes <= MaxArchiveBytes) ||
+          !(maximumBytes >= 1 && maximumBytes <= MaxJSInteger && std::trunc(maximumBytes) == maximumBytes) ||
           mkdir(output.fileSystemRepresentation, 0700) != 0) {
         message = @"No se pudo reservar una carpeta temporal para el RAR.";
       } else {

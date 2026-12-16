@@ -4,10 +4,10 @@ import utils from './extractionUtils.js';
 import { extractZip, writeZip } from './zipArchives.js';
 
 const {
-  CHUNK_BYTES, DISK_RESERVE_BYTES, MAX_ENTRIES, MAX_INPUT_BYTES, MAX_OUTPUT_BYTES,
-  checkSize, getSafeFileName, getSafeFolderName,
+  CHUNK_BYTES, MAX_ENTRIES, checkSize, getOutputLimit, getSafeFileName, getSafeFolderName,
 } = utils;
 
+const MAX_COMPRESSION_BYTES = 512 * 1024 * 1024;
 const MAX_ZIP_READ_BYTES = 8 * 1024 * 1024;
 const WORKSPACE_PREFIX = 'descompresor-';
 
@@ -42,12 +42,6 @@ function createWorkspace() {
   return { id, directory };
 }
 
-function outputLimit() {
-  const available = Paths.availableDiskSpace - DISK_RESERVE_BYTES;
-  if (available <= 0) throw new Error('No hay suficiente espacio libre.');
-  return Math.min(available, MAX_OUTPUT_BYTES);
-}
-
 /** @param {File} file */
 function fileReader(file) {
   /** @type {ReturnType<File['open']> | undefined} */
@@ -79,14 +73,17 @@ function fileReader(file) {
  * @param {File} temporary
  * @param {{name: string, file?: File}[]} sources
  * @param {AbortSignal} signal
- * @param {(done: number, total: number) => void} [onProgress]
+ * @param {{allowLargeFiles?: boolean, onProgress?: (done: number, total: number) => void}} [options]
  */
-async function createZip(temporary, sources, signal, onProgress) {
+async function createZip(temporary, sources, signal, { allowLargeFiles = false, onProgress } = {}) {
   checkSize(sources.length, MAX_ENTRIES, 'Se seleccionaron demasiados archivos.');
   const entries = sources.map(({ name, file }) => ({ name, source: file ? fileReader(file) : undefined }));
   const total = entries.reduce((sum, entry) => sum + (entry.source?.size ?? 0), 0);
-  checkSize(total, MAX_INPUT_BYTES, 'Los archivos seleccionados superan 512 MB en total.');
-  const limit = outputLimit();
+  const compressionLimit = allowLargeFiles ? Number.MAX_SAFE_INTEGER : MAX_COMPRESSION_BYTES;
+  checkSize(total, compressionLimit, allowLargeFiles
+    ? 'El tamaño de la carpeta no se puede representar.'
+    : 'Los archivos seleccionados superan 512 MB en total.');
+  const limit = Math.min(getOutputLimit(Paths.availableDiskSpace), compressionLimit);
   temporary.create({ overwrite: false });
   const handle = temporary.open(FileMode.WriteOnly);
   let written = 0;
@@ -94,8 +91,8 @@ async function createZip(temporary, sources, signal, onProgress) {
     await writeZip(entries, new WritableStream({
       async write(bytes) {
         signal.throwIfAborted();
+        checkSize(bytes.length, limit - written, 'El ZIP supera el límite de espacio disponible.');
         written += bytes.length;
-        checkSize(written, limit, 'El ZIP supera el límite de espacio disponible.');
         await handle.writeBytes(bytes);
       },
     }), signal, onProgress);
@@ -117,7 +114,7 @@ export async function compressSelectedFiles(assets, signal, onProgress) {
       name: `${index + 1}_${getSafeFileName(name)}`,
       file: new File(uri),
     }));
-    await createZip(temporary, files, signal, onProgress);
+    await createZip(temporary, files, signal, { onProgress });
     signal.throwIfAborted();
     const destination = new File(Paths.document, `descompresor-${id}.zip`);
     await temporary.move(destination, { overwrite: false });
@@ -197,10 +194,11 @@ async function extractRarToDirectory(source, result, limit, signal, password) {
 export async function extractSelectedArchive(asset, format, signal, onProgress, password = '') {
   const source = new File(asset.uri);
   if (!source.exists || source.size <= 0) throw new Error('El archivo está vacío o no se puede leer.');
-  checkSize(source.size, MAX_INPUT_BYTES, 'El archivo supera 512 MB.');
-  const limit = outputLimit();
+  checkSize(source.size, Number.MAX_SAFE_INTEGER, 'El tamaño del archivo no se puede representar.');
   const { directory, id } = createWorkspace();
   try {
+    // The picker has already copied the input into cache, on the same volume as the result.
+    const limit = getOutputLimit(Paths.availableDiskSpace);
     const result = new Directory(directory, 'resultado');
     const count = format === 'zip'
       ? await extractZipToDirectory(source, result, limit, signal, onProgress)
@@ -223,20 +221,21 @@ export async function prepareExtractionForSharing(root, signal) {
     /** @param {Directory} folder @param {string} prefix */
     function visit(folder, prefix) {
       signal.throwIfAborted();
-      for (const child of folder.list()) {
+      const children = folder.list();
+      if (prefix && !children.length) sources.push({ name: prefix });
+      for (const child of children) {
         const name = prefix + child.name;
-        checkSize(sources.length + 1, MAX_ENTRIES, 'La carpeta contiene demasiados archivos para compartir.');
         if (child instanceof Directory) {
-          sources.push({ name: name + '/' });
           visit(child, name + '/');
         } else {
           sources.push({ name, file: child });
         }
+        checkSize(sources.length, MAX_ENTRIES, 'La carpeta contiene demasiados archivos para compartir.');
       }
     }
     visit(root, '');
     const output = new File(directory, `${root.name}.zip`);
-    await createZip(output, sources, signal);
+    await createZip(output, sources, signal, { allowLargeFiles: true });
     return output.uri;
   } catch (error) {
     removeTemporary(directory);

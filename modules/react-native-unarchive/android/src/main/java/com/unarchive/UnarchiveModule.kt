@@ -26,7 +26,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 class UnarchiveModule(private val context: ReactApplicationContext) : NativeUnarchiveSpec(context) {
   companion object {
     const val NAME = "Unarchive"
-    private const val MAX_BYTES = 512L * 1024 * 1024
+    private const val MAX_JS_INTEGER = 9_007_199_254_740_991L
     private const val MAX_DICTIONARY = 128L * 1024 * 1024
     private const val MAX_ENTRIES = 4096
     private val stageName = Regex("descompresor-[0-9a-f-]{36}")
@@ -61,12 +61,12 @@ class UnarchiveModule(private val context: ReactApplicationContext) : NativeUnar
         val archive = File(archivePath).canonicalFile
         val output = File(outputPath).canonicalFile
         val staging = output.parentFile ?: error("Carpeta temporal inválida.")
-        require(archive.isFile && archive.length() in 1..MAX_BYTES &&
+        require(archive.isFile && archive.length() in 1..MAX_JS_INTEGER &&
           archive.path.startsWith(File(cache, "DocumentPicker").path + File.separator)) {
           "Se necesita una copia local válida del archivo RAR."
         }
         require(staging.parentFile == cache && stageName.matches(staging.name) &&
-          output.name == "resultado" && maximumBytes in 1.0..MAX_BYTES.toDouble() && output.mkdir()) {
+          output.name == "resultado" && maximumBytes in 1.0..MAX_JS_INTEGER.toDouble() && maximumBytes % 1.0 == 0.0 && output.mkdir()) {
           "No se pudo reservar una carpeta temporal para el RAR."
         }
         Result.success(extract(archive, output, maximumBytes.toLong(), password))

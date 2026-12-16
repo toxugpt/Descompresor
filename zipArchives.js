@@ -1,7 +1,7 @@
 import { Reader, ZipReader, ZipWriter, configure } from '@zip.js/zip.js/index-native.js';
 import utils from './extractionUtils.js';
 
-const { CHUNK_BYTES, EntryPaths, MAX_OUTPUT_BYTES, checkSize } = utils;
+const { CHUNK_BYTES, EntryPaths, checkSize } = utils;
 configure({ chunkSize: CHUNK_BYTES, useWebWorkers: false, useCompressionStream: false });
 
 /** @typedef {{size: number, readUint8Array(offset: number, length: number): Promise<Uint8Array>}} ArchiveReader */
@@ -58,6 +58,7 @@ export async function writeZip(entries, output, signal, onProgress) {
  * @param {(written: number) => void} [onProgress]
  */
 export async function extractZip(source, outputLimit, signal, createTarget, onProgress) {
+  checkSize(outputLimit, Number.MAX_SAFE_INTEGER, 'El límite de extracción no es válido.');
   const reader = new ZipReader(new StreamReader(source), {
     strictness: 'strict',
     checkSignature: true,
@@ -83,19 +84,18 @@ export async function extractZip(source, outputLimit, signal, createTarget, onPr
         continue;
       }
 
-      checkSize(entry.uncompressedSize, MAX_OUTPUT_BYTES, 'Una entrada excede el tamaño permitido.');
+      checkSize(entry.uncompressedSize, outputLimit - totalDeclared, 'La extracción supera el límite de espacio disponible.');
       totalDeclared += entry.uncompressedSize;
-      checkSize(totalDeclared, outputLimit, 'La extracción supera el límite de espacio disponible.');
       await createTarget(target, async (write) => {
         let written = 0;
         const output = new WritableStream({
           async write(chunk) {
             signal.throwIfAborted();
-            written += chunk.byteLength;
-            totalWritten += chunk.byteLength;
-            if (written > entry.uncompressedSize || totalWritten > outputLimit) {
+            if (chunk.byteLength > entry.uncompressedSize - written || chunk.byteLength > outputLimit - totalWritten) {
               throw new Error('El tamaño real descomprimido excede el límite permitido.');
             }
+            written += chunk.byteLength;
+            totalWritten += chunk.byteLength;
             await write(chunk);
             onProgress?.(totalWritten);
           },

@@ -181,13 +181,14 @@ export default function App() {
           throw new Error('Selecciona un archivo ZIP, CBZ, RAR o CBR.');
         }
         setStatus({ type: 'working', title: 'Extrayendo archivos', detail: asset.name });
-        let reportedMB = 0;
+        let lastProgressUpdate = Date.now();
         const { directory, count } = await extractWithPassword(asset, format, controller, (written) => {
-          const mb = Math.floor(written / (1024 * 1024));
-          if (mb > reportedMB) {
-            reportedMB = mb;
-            setStatus({ type: 'working', title: 'Extrayendo archivos', detail: `${mb} MB extraídos.` });
-          }
+          const now = Date.now();
+          if (now - lastProgressUpdate < 250) return;
+          lastProgressUpdate = now;
+          const mib = written / (1024 * 1024);
+          const size = mib >= 1024 ? `${(mib / 1024).toFixed(1)} GiB` : `${Math.floor(mib)} MiB`;
+          setStatus({ type: 'working', title: 'Extrayendo archivos', detail: `${size} extraídos.` });
         });
         setOutput({ uri: directory.uri, directory });
         setStatus({

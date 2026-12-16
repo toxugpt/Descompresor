@@ -86,3 +86,13 @@ test('rechaza un ZIP que perdió datos durante una copia', async () => {
   const zip = await makeZip([{ name: 'a.txt', source: arrayReader(Buffer.from('texto')) }]);
   await assert.rejects(readZip(zip.subarray(0, Math.floor(zip.length / 2)), 100));
 });
+
+test('extrae un ZIP64 con un presupuesto de 16 GiB', async () => {
+  const { Uint8ArrayWriter, ZipWriter } = require('@zip.js/zip.js/index-native.cjs');
+  const writer = new ZipWriter(new Uint8ArrayWriter(), { zip64: true });
+  const original = Buffer.from('archivo de prueba');
+  await writer.add('texto.txt', arrayReader(original));
+  const result = await readZip(await writer.close(), 16 * 1024 ** 3);
+  assert.equal(result.count, 1);
+  assert.deepEqual(result.entries.get('texto.txt'), original);
+});

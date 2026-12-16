@@ -1,6 +1,6 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { EntryPaths, getArchiveExtension, getSafeFolderName } = require('../extractionUtils');
+const { DISK_RESERVE_BYTES, EntryPaths, getArchiveExtension, getOutputLimit, getSafeFolderName } = require('../extractionUtils');
 const appConfig = require('../app.json');
 
 test('detecta la extensión sin distinguir mayúsculas', () => {
@@ -39,4 +39,12 @@ test('habilita la carpeta de documentos en Archivos de iOS', () => {
     (plugin) => Array.isArray(plugin) && plugin[0] === 'expo-file-system'
   );
   assert.equal(fileSystemPlugin?.[1].enableFileSharing, true);
+});
+
+
+test('reserva espacio para el sistema y permite más de 15 GiB de salida', () => {
+  const free = 17 * 1024 ** 3;
+  assert.equal(getOutputLimit(free), free - DISK_RESERVE_BYTES);
+  assert.ok(getOutputLimit(free) > 15 * 1024 ** 3);
+  assert.throws(() => getOutputLimit(DISK_RESERVE_BYTES), /espacio libre/);
 });
