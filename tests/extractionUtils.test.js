@@ -1,78 +1,42 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
-
-const {
-  countExtractedFiles,
-  getArchiveExtension,
-  getSafeFolderName,
-  sanitizeZipEntryName,
-  verifyExtractionDirectory,
-} = require('../extractionUtils');
+const { EntryPaths, getArchiveExtension, getSafeFolderName } = require('../extractionUtils');
 const appConfig = require('../app.json');
 
-class FakeDirectory {
-  constructor(name, items = [], exists = true) {
-    this.name = name;
-    this.items = items;
-    this.exists = exists;
-    this.uri = `file:///Documents/${name}`;
-  }
-
-  list() {
-    return this.items;
-  }
-}
-
-test('detecta formatos de archivo sin distinguir mayúsculas', () => {
+test('detecta la extensión sin distinguir mayúsculas', () => {
   assert.equal(getArchiveExtension('album.CBZ'), 'cbz');
   assert.equal(getArchiveExtension('sin-extension'), '');
 });
 
-test('crea nombres de carpeta seguros', () => {
+test('genera etiquetas de carpeta válidas y breves', () => {
   assert.equal(getSafeFolderName('mi:archivo?.zip'), 'mi_archivo_');
   assert.equal(getSafeFolderName('archivo.zip'), 'archivo');
   assert.equal(getSafeFolderName('.zip'), 'extraidos');
+  assert.equal(getSafeFolderName('á'.repeat(100) + '.zip').length, 50);
 });
 
-test('normaliza rutas internas y elimina componentes inseguros', () => {
-  assert.equal(
-    sanitizeZipEntryName('folder\\..\\image.png'),
-    'folder/image.png'
-  );
-  assert.equal(sanitizeZipEntryName('/../secret.txt'), 'secret.txt');
+test('preserva componentes válidos y permite declarar una carpeta implícita', () => {
+  const paths = new EntryPaths();
+  assert.deepEqual(paths.add('álbum/página 01.png', false), ['álbum', 'página 01.png']);
+  assert.deepEqual(paths.add('álbum/', true), ['álbum']);
 });
 
-test('cuenta archivos en carpetas anidadas', () => {
-  const nested = new FakeDirectory('nested', [{ name: 'b.txt' }]);
-  const root = new FakeDirectory('root', [{ name: 'a.txt' }, nested]);
-
-  assert.equal(countExtractedFiles(root, FakeDirectory), 2);
+test('rechaza rutas vacías y colisiones entre entradas', () => {
+  const paths = new EntryPaths();
+  paths.add('fotos', false);
+  assert.throws(() => paths.add('fotos/imagen.jpg', false), /rutas duplicadas/);
+  assert.throws(() => paths.add('FOTOS', false), /rutas duplicadas/);
+  assert.throws(() => paths.add('', false), /ruta no admitida/);
 });
 
-test('verifica que la carpeta existe y contiene archivos', () => {
-  const directory = new FakeDirectory('root', [{ name: 'archivo.txt' }]);
-
-  assert.equal(verifyExtractionDirectory(directory, FakeDirectory), 1);
-  assert.throws(
-    () => verifyExtractionDirectory(new FakeDirectory('empty', []), FakeDirectory),
-    /está vacía/
-  );
-  assert.throws(
-    () =>
-      verifyExtractionDirectory(
-        new FakeDirectory('missing', [{ name: 'archivo.txt' }], false),
-        FakeDirectory
-      ),
-    /No se creó/
-  );
+test('limita la profundidad de carpetas', () => {
+  const paths = new EntryPaths();
+  assert.throws(() => paths.add(Array(25).fill('carpeta').join('/'), true), /ruta no admitida/);
 });
 
 test('habilita la carpeta de documentos en Archivos de iOS', () => {
   const fileSystemPlugin = appConfig.expo.plugins.find(
-    (plugin) =>
-      Array.isArray(plugin) && plugin[0] === 'expo-file-system'
+    (plugin) => Array.isArray(plugin) && plugin[0] === 'expo-file-system'
   );
-
-  assert.ok(fileSystemPlugin);
-  assert.equal(fileSystemPlugin[1].enableFileSharing, true);
+  assert.equal(fileSystemPlugin?.[1].enableFileSharing, true);
 });

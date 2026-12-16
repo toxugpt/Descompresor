@@ -44,3 +44,12 @@ npx eas-cli@latest build --platform ios --profile preview
 Instala el artefacto desde la página del build. Vuelve a generar el build preview cuando quieras incluir cambios nuevos.
 
 Las instalaciones internas de iOS requieren una cuenta activa del Apple Developer Program y que el iPhone esté registrado en el perfil de aprovisionamiento. EAS compila en la nube, por lo que no hace falta Xcode ni un simulador de PC.
+
+## IPA sin firma para pruebas personales
+
+En GitHub Actions, ejecuta manualmente **Build iOS IPA** en la rama que quieras probar. Cuando termine,
+descarga **Descompresor-iOS** y descomprime el artefacto para obtener `Descompresor.ipa`.
+
+Este IPA contiene el JavaScript de la versión Release. Antes de instalarlo en un iPhone con iOS estándar,
+fírmalo con tu método de pruebas y usa un perfil que incluya el dispositivo. Para obtener un instalador
+firmado desde EAS, usa el perfil `preview` indicado arriba.

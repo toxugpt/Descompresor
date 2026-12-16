@@ -1,3 +1,13 @@
+const MAX_INPUT_BYTES = 512 * 1024 * 1024;
+const MAX_OUTPUT_BYTES = 512 * 1024 * 1024;
+const MAX_ENTRIES = 4096;
+const MAX_PATH_DEPTH = 24;
+const MAX_PATH_BYTES = 1024;
+const CHUNK_BYTES = 64 * 1024;
+const DISK_RESERVE_BYTES = 32 * 1024 * 1024;
+
+const invalidPathCharacters = /[<>:"|?*]|\p{Cc}/u;
+
 /** @param {string} name */
 function getArchiveExtension(name) {
   const match = name.match(/\.([^.]+)$/);
@@ -5,59 +15,91 @@ function getArchiveExtension(name) {
 }
 
 /** @param {string} name */
-function getSafeFolderName(name) {
-  const archiveBaseName = name.replace(/\.[^.]+$/, '');
-  return archiveBaseName.replace(/[\\/:*?"<>|]/g, '_') || 'extraidos';
+function getSafeFileName(name) {
+  return Array.from(name.normalize('NFC'))
+    .map((character) => /[\\/]/.test(character) || invalidPathCharacters.test(character) ? '_' : character)
+    .slice(0, 50)
+    .join('')
+    .replace(/^[.\s]+|[.\s]+$/g, '') || 'archivo';
 }
 
 /** @param {string} name */
-function sanitizeZipEntryName(name) {
-  return name
-    .replace(/\\/g, '/')
-    .split('/')
-    .filter((part) => part && part !== '.' && part !== '..')
-    .join('/');
+function getSafeFolderName(name) {
+  const base = name.replace(/\.[^.]+$/, '');
+  return /^[.\s]*$/.test(base) ? 'extraidos' : getSafeFileName(base);
 }
 
 /**
- * @param {{list(): any[], exists: boolean, uri: string}} directory
- * @param {new (...args: any[]) => any} DirectoryClass
+ * Validates components before joining them to a private, freshly created directory.
+ * @param {string} name
+ * @param {boolean} directory
  */
-function countExtractedFiles(directory, DirectoryClass) {
-  let count = 0;
+function getEntryPath(name, directory) {
+  const path = name.replace(/\\/g, '/');
+  const parts = (directory && path.endsWith('/') ? path.slice(0, -1) : path).split('/');
+  const encoder = new TextEncoder();
+  if (
+    parts.length > MAX_PATH_DEPTH ||
+    encoder.encode(path).length > MAX_PATH_BYTES ||
+    parts.some((part) =>
+      !part || part === '.' || part === '..' || /[. ]$/.test(part) ||
+      invalidPathCharacters.test(part) || encoder.encode(part).length > 255
+    )
+  ) {
+    throw new Error('El archivo contiene una ruta no admitida.');
+  }
+  return parts;
+}
 
-  for (const item of directory.list()) {
-    if (item instanceof DirectoryClass) {
-      count += countExtractedFiles(item, DirectoryClass);
-    } else {
-      count += 1;
+/** @param {string} component */
+function pathKey(component) {
+  return component.normalize('NFC').toUpperCase().toLowerCase().normalize('NFC');
+}
+
+class EntryPaths {
+  constructor() {
+    /** @type {Map<string, {original: string, directory: boolean, explicit: boolean}>} */
+    this.entries = new Map();
+    this.count = 0;
+  }
+
+  /** @param {string} name @param {boolean} directory */
+  add(name, directory) {
+    if (++this.count > MAX_ENTRIES) throw new Error('El archivo contiene demasiadas entradas.');
+    const parts = getEntryPath(name, directory);
+    let key = '';
+    for (const [index, original] of parts.entries()) {
+      key += '/' + pathKey(original);
+      const explicit = index === parts.length - 1;
+      const isDirectory = !explicit || directory;
+      const previous = this.entries.get(key);
+      if (previous && (
+        previous.original !== original || previous.directory !== isDirectory ||
+        (previous.explicit && explicit)
+      )) {
+        throw new Error('El archivo contiene rutas duplicadas o incompatibles.');
+      }
+      this.entries.set(key, { original, directory: isDirectory, explicit: explicit || !!previous?.explicit });
+      if (this.entries.size > MAX_ENTRIES * 2) throw new Error('El archivo crea demasiadas rutas.');
     }
+    return parts;
   }
-
-  return count;
 }
 
-/**
- * @param {{list(): any[], exists: boolean, uri: string}} directory
- * @param {new (...args: any[]) => any} DirectoryClass
- */
-function verifyExtractionDirectory(directory, DirectoryClass) {
-  if (!directory.exists) {
-    throw new Error(`No se creó la carpeta de extracción: ${directory.uri}`);
-  }
-
-  const fileCount = countExtractedFiles(directory, DirectoryClass);
-  if (fileCount === 0) {
-    throw new Error(`La carpeta de extracción está vacía: ${directory.uri}`);
-  }
-
-  return fileCount;
+/** @param {number} size @param {number} maximum @param {string} message */
+function checkSize(size, maximum, message) {
+  if (!Number.isSafeInteger(size) || size < 0 || size > maximum) throw new Error(message);
 }
 
 module.exports = {
-  countExtractedFiles,
+  CHUNK_BYTES,
+  DISK_RESERVE_BYTES,
+  EntryPaths,
+  MAX_ENTRIES,
+  MAX_INPUT_BYTES,
+  MAX_OUTPUT_BYTES,
+  checkSize,
   getArchiveExtension,
+  getSafeFileName,
   getSafeFolderName,
-  sanitizeZipEntryName,
-  verifyExtractionDirectory,
 };

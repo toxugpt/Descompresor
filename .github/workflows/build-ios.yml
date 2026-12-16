@@ -20,13 +20,14 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: '22'
+          cache: npm
 
       - name: Instalar dependencias
         run: npm ci
 
       - name: Generar proyecto iOS
         env:
-         CI: "1"
+          CI: "1"
         run: npx expo prebuild --platform ios --clean --no-install
 
       - name: Instalar CocoaPods

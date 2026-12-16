@@ -1,8 +1,8 @@
 import { StatusBar } from 'expo-status-bar';
 import * as DocumentPicker from 'expo-document-picker';
-import { Directory, File, FileMode, Paths } from 'expo-file-system';
+
 import * as Sharing from 'expo-sharing';
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import { SafeAreaProvider, SafeAreaView } from 'react-native-safe-area-context';
 import {
   ActivityIndicator,
@@ -14,20 +14,14 @@ import {
   View,
 } from 'react-native';
 import {
-  Unzip,
-  UnzipInflate,
-  UnzipPassThrough,
-  Zip,
-  ZipDeflate,
-} from 'fflate';
+  compressSelectedFiles,
+  extractSelectedArchive,
+  prepareExtractionForSharing,
+  removePickerCopies,
+} from './archiveStorage';
 import extractionUtils from './extractionUtils';
 
-const {
-  getArchiveExtension,
-  getSafeFolderName,
-  sanitizeZipEntryName,
-  verifyExtractionDirectory,
-} = extractionUtils;
+const { getArchiveExtension } = extractionUtils;
 
 const MODES = {
   compress: {
@@ -57,374 +51,152 @@ function getErrorMessage(error) {
   return 'No se pudo completar la operación. Inténtalo de nuevo.';
 }
 
-function yieldToUI() {
-  return new Promise((resolve) => setTimeout(resolve, 0));
-}
+const INITIAL_STATUS = {
+  type: 'idle',
+  title: 'Listo para empezar',
+  detail: 'Elige una opción para trabajar con tus archivos.',
+};
 
 export default function App() {
-  const [mode, setMode] = useState(
-    /** @type {'compress'|'extract'} */ ('compress')
-  );
+  const [mode, setMode] = useState(/** @type {'compress'|'extract'} */ ('compress'));
   const [busy, setBusy] = useState(false);
-  const [progress, setProgress] = useState(0);
-  const [progressLabel, setProgressLabel] = useState('');
-  const [indeterminateProgress, setIndeterminateProgress] = useState(false);
-  const [status, setStatus] = useState(
-    /** @type {{type:'idle'|'working'|'success'|'error',title:string,detail:string,outputUri:string|null}} */ ({
-    type: 'idle',
-    title: 'Listo para empezar',
-    detail: 'Elige una opción para trabajar con tus archivos.',
-    outputUri: null,
-    })
+  const [canCancel, setCanCancel] = useState(false);
+  const [cancelRequested, setCancelRequested] = useState(false);
+  const [progress, setProgress] = useState(/** @type {number|null} */ (null));
+  const [status, setStatus] = useState(INITIAL_STATUS);
+  const [output, setOutput] = useState(
+    /** @type {{uri: string, directory?: import('expo-file-system').Directory}|null} */ (null)
   );
-
+  const operation = useRef(/** @type {AbortController|null} */ (null));
   const currentMode = MODES[mode];
 
   /** @param {'compress'|'extract'} nextMode */
   function changeMode(nextMode) {
-    if (busy) {
-      return;
-    }
-
+    if (operation.current) return;
     setMode(nextMode);
-    setProgress(0);
-    setProgressLabel('');
-    setIndeterminateProgress(false);
+    setStatus(INITIAL_STATUS);
+    setOutput(null);
+    setProgress(null);
+  }
+
+  function cancelOperation() {
+    setCancelRequested(true);
+    operation.current?.abort();
+  }
+
+  async function startOperation() {
+    if (operation.current) return;
+    const controller = new AbortController();
+    operation.current = controller;
+    setBusy(true);
+    setProgress(null);
+    setOutput(null);
     setStatus({
-      type: 'idle',
-      title: 'Listo para empezar',
-      detail: 'Elige una opción para trabajar con tus archivos.',
-      outputUri: null,
+      type: 'working',
+      title: 'Selecciona el contenido',
+      detail: currentMode.description,
     });
-  }
-
-  async function compressFiles() {
+    let assets = /** @type {import('expo-document-picker').DocumentPickerAsset[]} */ ([]);
     try {
-      setBusy(true);
-      setProgress(0);
-      setIndeterminateProgress(false);
-      setProgressLabel('Preparando archivos');
-      setStatus({
-        type: 'working',
-        title: 'Selecciona los archivos',
-        detail: 'Puedes elegir varios archivos a la vez.',
-        outputUri: null,
-      });
-
-      const result = await DocumentPicker.getDocumentAsync({
+      const selection = await DocumentPicker.getDocumentAsync({
         type: '*/*',
-        multiple: true,
+        multiple: mode === 'compress',
         copyToCacheDirectory: true,
       });
-
-      if (result.canceled) {
-        setStatus({
-          type: 'idle',
-          title: 'Operación cancelada',
-          detail: 'No se seleccionó ningún archivo.',
-          outputUri: null,
-        });
+      if (selection.canceled) {
+        setStatus({ type: 'idle', title: 'Operación cancelada', detail: 'No se seleccionó ningún archivo.' });
         return;
       }
-
-      const sourceFiles = result.assets.map((asset, index) => ({
-        asset,
-        name: `${index + 1}_${asset.name.replace(/[\\/]/g, '_')}`,
-        size: new File(asset.uri).size ?? asset.size ?? 0,
-      }));
-      const totalBytes = Math.max(
-        1,
-        sourceFiles.reduce((sum, file) => sum + file.size, 0)
-      );
-      let processedBytes = 0;
-      /** @type {Uint8Array[]} */
-      const archiveChunks = [];
-      let archiveSize = 0;
-      const archive = new Zip((error, chunk) => {
-        if (error) throw error;
-        if (chunk) {
-          archiveChunks.push(chunk);
-          archiveSize += chunk.length;
+      assets = selection.assets;
+      setCanCancel(true);
+      if (mode === 'compress') {
+        setStatus({ type: 'working', title: 'Comprimiendo archivos', detail: 'Creando el archivo ZIP.' });
+        const file = await compressSelectedFiles(assets, controller.signal,
+          (done, total) => setProgress(Math.floor(done / total * 99)));
+        setOutput({ uri: file.uri });
+        setStatus({
+          type: 'success',
+          title: 'Archivo ZIP creado',
+          detail: Platform.OS === 'ios'
+            ? `Disponible en Archivos > En mi iPhone > Descompresor como ${file.name}.`
+            : 'Abre «Compartir resultado» para guardar o enviar el ZIP.',
+        });
+      } else {
+        const asset = assets[0];
+        const extension = getArchiveExtension(asset.name);
+        const format = ['zip', 'cbz'].includes(extension) ? 'zip' : 'rar';
+        if (!['zip', 'cbz', 'rar', 'cbr'].includes(extension)) {
+          throw new Error('Selecciona un archivo ZIP, CBZ, RAR o CBR.');
         }
-      });
-
-      setStatus({
-        type: 'working',
-        title: 'Comprimiendo archivos',
-        detail: `${sourceFiles.length} archivo${sourceFiles.length === 1 ? '' : 's'} seleccionado${sourceFiles.length === 1 ? '' : 's'}.`,
-        outputUri: null,
-      });
-
-      for (const [index, source] of sourceFiles.entries()) {
-        setProgressLabel(`Comprimiendo ${source.asset.name}`);
-        const zipFile = new ZipDeflate(source.name, { level: 6 });
-        archive.add(zipFile);
-        const input = new File(source.asset.uri).open(FileMode.ReadOnly);
-        try {
-          while ((input.offset ?? 0) < (input.size ?? 0)) {
-            const chunk = await input.readBytes(64 * 1024);
-            if (!chunk.length) break;
-            processedBytes += chunk.length;
-            const isLast = input.offset === input.size;
-            zipFile.push(chunk, isLast);
-            setProgress(Math.min(0.98, processedBytes / totalBytes));
-            await yieldToUI();
+        setStatus({ type: 'working', title: 'Extrayendo archivos', detail: asset.name });
+        let reportedMB = 0;
+        const { directory, count } = await extractSelectedArchive(asset, format, controller.signal, (written) => {
+          const mb = Math.floor(written / (1024 * 1024));
+          if (mb > reportedMB) {
+            reportedMB = mb;
+            setStatus({ type: 'working', title: 'Extrayendo archivos', detail: `${mb} MB extraídos.` });
           }
-          if (source.size === 0) zipFile.push(new Uint8Array(0), true);
-        } finally {
-          input.close();
-        }
-        setProgress((index + 1) / sourceFiles.length);
-      }
-      archive.end();
-      const archiveBytes = new Uint8Array(archiveSize);
-      let offset = 0;
-      for (const chunk of archiveChunks) {
-        archiveBytes.set(chunk, offset);
-        offset += chunk.length;
-      }
-      const outputFile = new File(Paths.document, `descompresor_${Date.now()}.zip`);
-      outputFile.create({ overwrite: true });
-      await outputFile.write(archiveBytes);
-      setProgress(1);
-      setProgressLabel('Compresión completada');
-      setStatus({
-        type: 'success',
-        title: 'Archivo ZIP creado',
-        detail: `${sourceFiles.length} archivo${sourceFiles.length === 1 ? '' : 's'} comprimido${sourceFiles.length === 1 ? '' : 's'} correctamente.`,
-        outputUri: outputFile.uri,
-      });
-    } catch (error) {
-      setStatus({
-        type: 'error',
-        title: 'No se pudo comprimir',
-        detail: getErrorMessage(error),
-        outputUri: null,
-      });
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  async function extractArchive() {
-    let extractionStartedAt = Date.now();
-    let selectedArchiveName = '';
-    try {
-      setBusy(true);
-      setProgress(0);
-      setIndeterminateProgress(false);
-      setProgressLabel('Leyendo archivo');
-      setStatus({
-        type: 'working',
-        title: 'Selecciona un archivo',
-        detail: 'Formatos admitidos: ZIP, CBZ, RAR y CBR.',
-        outputUri: null,
-      });
-
-      const result = await DocumentPicker.getDocumentAsync({
-        type: '*/*',
-        multiple: false,
-        copyToCacheDirectory: true,
-      });
-
-      if (result.canceled) {
-        setStatus({
-          type: 'idle',
-          title: 'Operación cancelada',
-          detail: 'No se seleccionó ningún archivo.',
-          outputUri: null,
         });
-        return;
-      }
-
-      const asset = result.assets[0];
-      selectedArchiveName = asset.name;
-      const extension = getArchiveExtension(asset.name);
-      const safeFolderName = getSafeFolderName(asset.name);
-      const outputDirectory = new Directory(Paths.document, safeFolderName);
-      extractionStartedAt = Date.now();
-      console.info('[Descompresor] Inicio de extracción', {
-        archive: asset.name,
-        format: extension,
-        outputUri: outputDirectory.uri,
-      });
-      if (['rar', 'cbr'].includes(extension)) {
-        setStatus({
-          type: 'working',
-          title: 'Extrayendo archivo RAR',
-          detail: `Procesando ${asset.name} en tu dispositivo.`,
-          outputUri: null,
-        });
-        setIndeterminateProgress(true);
-        setProgressLabel('El motor nativo está extrayendo los archivos');
-
-        /** @param {string} uri */
-        const nativePath = (uri) =>
-          decodeURIComponent(uri.replace(/^file:\/\//, ''));
-        let unarchive;
-        try {
-          ({ unarchive } = await import('react-native-unarchive'));
-        } catch {
-          throw new Error(
-            'Para extraer RAR instala el development build de Descompresor. Expo Go no incluye el módulo nativo.'
-          );
-        }
-        const extracted = await unarchive(
-          nativePath(asset.uri),
-          nativePath(outputDirectory.uri)
-        );
-        const extractedCount = verifyExtractionDirectory(
-          outputDirectory,
-          Directory
-        );
-        if (extracted.files.length !== extractedCount) {
-          throw new Error(
-            `La extracción declaró ${extracted.files.length} archivos, pero se encontraron ${extractedCount}.`
-          );
-        }
-
-        setProgress(1);
-        setIndeterminateProgress(false);
-        setProgressLabel(`Extracción completada en ${safeFolderName}`);
+        setOutput({ uri: directory.uri, directory });
         setStatus({
           type: 'success',
           title: 'Archivo extraído',
-          detail: `${extractedCount} archivo${extractedCount === 1 ? '' : 's'} extraído${extractedCount === 1 ? '' : 's'} en ${getExtractionLocation(safeFolderName)}.`,
-          outputUri: null,
+          detail: `${count} ${count === 1 ? 'archivo extraído' : 'archivos extraídos'}. ` +
+            (Platform.OS === 'ios'
+              ? `Disponible en Archivos > En mi iPhone > Descompresor > ${directory.name}.`
+              : 'Abre «Compartir resultado» para exportar la carpeta como ZIP.'),
         });
-        console.info('[Descompresor] Extracción completada', {
-          archive: asset.name,
-          durationMs: Date.now() - extractionStartedAt,
-          extractedCount,
-          outputUri: outputDirectory.uri,
-        });
-        return;
       }
-      if (!['zip', 'cbz'].includes(extension)) {
-        throw new Error('El archivo seleccionado no es ZIP, CBZ, RAR ni CBR.');
-      }
-
-      setStatus({
-        type: 'working',
-        title: 'Extrayendo archivos',
-        detail: `Procesando ${asset.name} en tu dispositivo.`,
-        outputUri: null,
-      });
-
-      const contents = await new File(asset.uri).bytes();
-      const archiveSize = Math.max(1, contents.length);
-      outputDirectory.create({ intermediates: true, idempotent: true });
-      let writtenCount = 0;
-      /** @type {Promise<void>[]} */
-      const pendingWrites = [];
-      let extractionError = null;
-      const unzipper = new Unzip((zipEntry) => {
-        const safeName = sanitizeZipEntryName(zipEntry.name);
-        if (!safeName || zipEntry.name.endsWith('/')) return;
-        const outputFile = new File(outputDirectory, safeName);
-        outputFile.create({ intermediates: true, overwrite: true });
-        const handle = outputFile.open(FileMode.WriteOnly);
-        let writeChain = Promise.resolve();
-        zipEntry.ondata = (error, chunk, final) => {
-          if (error) {
-            extractionError = error;
-            return;
-          }
-          if (chunk?.length) {
-            writeChain = writeChain.then(() => handle.writeBytes(chunk));
-          }
-          if (final) {
-            writeChain = writeChain.then(() => {
-              handle.close();
-              writtenCount += 1;
-            });
-            pendingWrites.push(writeChain);
-          }
-        };
-        zipEntry.start();
-      });
-      unzipper.register(UnzipInflate);
-      unzipper.register(UnzipPassThrough);
-      for (let offset = 0; offset < contents.length; offset += 64 * 1024) {
-        const end = Math.min(offset + 64 * 1024, contents.length);
-        unzipper.push(contents.subarray(offset, end), end === contents.length);
-        setProgress(end / archiveSize);
-        setProgressLabel(`Descomprimiendo ${Math.round((end / archiveSize) * 100)}%`);
-        await yieldToUI();
-        if (extractionError) throw extractionError;
-      }
-      await Promise.all(pendingWrites);
-      if (extractionError) throw extractionError;
-      const extractedCount = verifyExtractionDirectory(
-        outputDirectory,
-        Directory
-      );
-      if (writtenCount !== extractedCount) {
-        throw new Error(
-          `Se escribieron ${writtenCount} archivos, pero se encontraron ${extractedCount}.`
-        );
-      }
-
-      setStatus({
-        type: 'success',
-        title: 'Archivo extraído',
-        detail: `${extractedCount} archivo${extractedCount === 1 ? '' : 's'} extraído${extractedCount === 1 ? '' : 's'} en ${getExtractionLocation(safeFolderName)}.`,
-        outputUri: null,
-      });
-      setProgress(1);
-      setProgressLabel(`Extracción completada en ${safeFolderName}`);
-      console.info('[Descompresor] Extracción completada', {
-        archive: asset.name,
-        durationMs: Date.now() - extractionStartedAt,
-        extractedCount,
-        outputUri: outputDirectory.uri,
-      });
+      setProgress(100);
     } catch (error) {
-      console.error('[Descompresor] Extracción fallida', {
-        archive: selectedArchiveName,
-        durationMs: Date.now() - extractionStartedAt,
-        error: getErrorMessage(error),
-      });
-      setStatus({
-        type: 'error',
-        title: 'No se pudo extraer',
-        detail: getErrorMessage(error),
-        outputUri: null,
-      });
+      setStatus(controller.signal.aborted
+        ? { type: 'idle', title: 'Operación cancelada', detail: 'Se descartó el resultado pendiente.' }
+        : {
+          type: 'error',
+          title: mode === 'compress' ? 'No se pudo comprimir' : 'No se pudo extraer',
+          detail: getErrorMessage(error),
+        });
     } finally {
+      removePickerCopies(assets);
+      operation.current = null;
       setBusy(false);
-    }
-
-    /** @param {string} folderName */
-    function getExtractionLocation(folderName) {
-      return Platform.OS === 'ios'
-        ? `Archivos > En mi iPhone > Descompresor > ${folderName}`
-        : `Documentos/${folderName}`;
+      setCanCancel(false);
+      setCancelRequested(false);
     }
   }
 
   async function shareOutput() {
-    if (!status.outputUri) {
-      return;
-    }
-
+    if (!output || operation.current) return;
+    const controller = new AbortController();
+    operation.current = controller;
+    setBusy(true);
     try {
-      await Sharing.shareAsync(status.outputUri);
+      if (!(await Sharing.isAvailableAsync())) throw new Error('Compartir no está disponible en este dispositivo.');
+      if (output.directory) {
+        setCanCancel(true);
+        setProgress(null);
+        setStatus({ type: 'working', title: 'Preparando el ZIP', detail: 'Empaquetando la carpeta extraída.' });
+      }
+      const uri = output.directory
+        ? await prepareExtractionForSharing(output.directory, controller.signal)
+        : output.uri;
+      if (controller.signal.aborted) {
+        setStatus({ type: 'idle', title: 'Exportación cancelada', detail: 'Puedes volver a compartir el resultado.' });
+        return;
+      }
+      setCanCancel(false);
+      await Sharing.shareAsync(uri, { mimeType: 'application/zip' });
+      setProgress(100);
+      setStatus({ type: 'success', title: 'Resultado disponible', detail: 'Puedes volver a compartirlo en cualquier momento.' });
     } catch (error) {
-      setStatus((current) => ({
-        ...current,
-        type: 'error',
-        title: 'No se pudo compartir',
-        detail: getErrorMessage(error),
-      }));
-    }
-  }
-
-  function startOperation() {
-    if (mode === 'compress') {
-      compressFiles();
-    } else {
-      extractArchive();
+      setStatus(controller.signal.aborted
+        ? { type: 'idle', title: 'Exportación cancelada', detail: 'Puedes volver a compartir el resultado.' }
+        : { type: 'error', title: 'No se pudo compartir', detail: getErrorMessage(error) });
+    } finally {
+      operation.current = null;
+      setBusy(false);
+      setCanCancel(false);
+      setCancelRequested(false);
     }
   }
 
@@ -451,7 +223,8 @@ export default function App() {
             <Pressable
               key={key}
               accessibilityRole="button"
-              accessibilityState={{ selected: mode === key }}
+              accessibilityState={{ selected: mode === key, disabled: busy }}
+              disabled={busy}
               onPress={() => changeMode(key)}
               style={[
                 styles.segment,
@@ -526,29 +299,37 @@ export default function App() {
           <Text style={styles.statusTitle}>{status.title}</Text>
           <Text style={styles.statusDetail}>{status.detail}</Text>
 
-      {status.type === 'working' || status.type === 'success' ? (
-        <View style={styles.progressContainer} accessibilityLiveRegion="polite">
-          {indeterminateProgress ? (
-            <ActivityIndicator color="#000" />
-          ) : (
-            <>
-              <View
-                accessibilityRole="progressbar"
-                accessibilityValue={{ min: 0, max: 100, now: Math.round(progress * 100) }}
-                style={styles.progressTrack}
-              >
-                <View
-                  style={[styles.progressFill, { width: `${Math.round(progress * 100)}%` }]}
-                />
-              </View>
-              <Text style={styles.progressPercent}>{Math.round(progress * 100)}%</Text>
-            </>
-          )}
-          <Text style={styles.progressLabel}>{progressLabel}</Text>
-        </View>
-      ) : null}
+          {status.type === 'working' || status.type === 'success' ? (
+            <View style={styles.progressContainer} accessibilityLiveRegion="polite">
+              {progress === null ? (
+                <ActivityIndicator color="#000" />
+              ) : (
+                <>
+                  <View
+                    accessibilityRole="progressbar"
+                    accessibilityValue={{ min: 0, max: 100, now: progress }}
+                    style={styles.progressTrack}
+                  >
+                    <View style={[styles.progressFill, { width: `${progress}%` }]} />
+                  </View>
+                  <Text style={styles.progressPercent}>{progress}%</Text>
+                </>
+              )}
+            </View>
+          ) : null}
 
-          {status.outputUri ? (
+          {canCancel ? (
+            <Pressable
+              accessibilityRole="button"
+              disabled={cancelRequested}
+              onPress={cancelOperation}
+              style={[styles.shareButton, cancelRequested && styles.buttonDisabled]}
+            >
+              <Text style={styles.shareButtonText}>{cancelRequested ? 'Cancelando…' : 'Cancelar'}</Text>
+            </Pressable>
+          ) : null}
+
+          {output && !busy ? (
             <Pressable
               accessibilityRole="button"
               onPress={shareOutput}
@@ -741,11 +522,6 @@ const styles = StyleSheet.create({
     fontSize: 12,
     fontWeight: '800',
     marginTop: 6,
-  },
-  progressLabel: {
-    color: '#555',
-    fontSize: 12,
-    marginTop: 3,
   },
   shareButton: {
     alignItems: 'center',

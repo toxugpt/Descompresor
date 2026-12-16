@@ -3,6 +3,10 @@
     "name": "Descompresor",
     "slug": "Descompresor",
     "version": "1.0.0",
+    "platforms": [
+      "ios",
+      "android"
+    ],
     "plugins": [
       "expo-sharing",
       [
@@ -25,8 +29,7 @@
       "package": "com.toxugptprompt.Descompresor"
     },
     "ios": {
-      "bundleIdentifier": "com.toxugptprompt.Descompresor",
-      "deploymentTarget": "16.4"
+      "bundleIdentifier": "com.toxugptprompt.Descompresor"
     },
     "extra": {
       "eas": {
