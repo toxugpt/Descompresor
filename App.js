@@ -1,10 +1,13 @@
 import { StatusBar } from 'expo-status-bar';
 import * as DocumentPicker from 'expo-document-picker';
 import * as Sharing from 'expo-sharing';
-import { useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { fetch as expoFetch } from 'expo/fetch';
+import * as LocalAuthentication from 'expo-local-authentication';
 import { SafeAreaProvider, SafeAreaView } from 'react-native-safe-area-context';
 import {
   ActivityIndicator,
+  AppState,
   KeyboardAvoidingView,
   Modal,
   Platform,
@@ -18,12 +21,19 @@ import {
 import {
   compressSelectedFiles,
   extractSelectedArchive,
+  getPrivateVault,
+  recoverSelectedZip,
+  verifySelectedArchive,
   prepareExtractionForSharing,
   removePickerCopies,
 } from './archiveStorage';
 import extractionUtils from './extractionUtils';
 import ArchivePreview from './ArchivePreview';
 import { pickArchiveForPreview } from './previewSource';
+import { CompressionOptions, ToolButton, VaultFiles, WebDavOptions, WifiOptions } from './ArchiveTools';
+import { passwordChallenge } from './zipArchives';
+import { webDavArchive } from './rangeArchive';
+import { orderZipVolumes } from './zipVolumes';
 
 const { getArchiveExtension } = extractionUtils;
 
@@ -34,7 +44,6 @@ const MODES = {
     description:
       'Selecciona uno o varios archivos y crea un archivo ZIP en tu dispositivo.',
     action: 'Seleccionar archivos',
-    formats: ['ZIP'],
   },
   extract: {
     label: 'DESCOMPRIMIR',
@@ -42,14 +51,12 @@ const MODES = {
     description:
       'Selecciona un archivo ZIP, CBZ, RAR o CBR y extrae su contenido.',
     action: 'Seleccionar archivo',
-    formats: ['ZIP', 'CBZ', 'RAR', 'CBR'],
   },
   preview: {
     label: 'VISTA PREVIA',
     title: 'Ver contenido',
     description: 'Abre fotos, vídeos o texto de un comprimido y consulta su lista de archivos.',
     action: 'Abrir comprimido',
-    formats: ['ZIP', 'CBZ', 'RAR', 'CBR'],
   },
 };
 
@@ -62,6 +69,18 @@ function getErrorMessage(error) {
   return 'No se pudo completar la operación. Inténtalo de nuevo.';
 }
 
+const TOOLS = /** @type {const} */ ([
+  { key: 'vault', label: 'Bóveda privada', description: 'Guarda y abre archivos extraídos dentro de la app con Face ID o Touch ID.' },
+  { key: 'wifi', label: 'Transferencia Wi-Fi', description: 'Recibe archivos del ordenador y envía el archivo que elijas.' },
+  { key: 'cloud', label: 'WebDAV', description: 'Abre un ZIP o CBZ mediante lecturas por rangos del servidor.' },
+  { key: 'verify', label: 'Verificar ZIP o RAR', description: 'Comprueba los datos de las entradas antes de extraer el archivo.' },
+  { key: 'recover', label: 'Recuperar ZIP', description: 'Recupera entradas verificadas si el índice del ZIP sigue siendo legible.' },
+]);
+
+/** @typedef {typeof TOOLS[number]['key']} Tool */
+/** @typedef {import('./previewSource').PreviewSource} PreviewSource */
+/** @typedef {import('expo-file-system').Directory} Directory */
+
 const INITIAL_STATUS = {
   type: 'idle',
   title: 'Listo para empezar',
@@ -70,13 +89,20 @@ const INITIAL_STATUS = {
 
 export default function App() {
   const [mode, setMode] = useState(/** @type {'compress'|'extract'|'preview'} */ ('compress'));
+  const [tool, setTool] = useState(/** @type {Tool | null} */ (null));
+  const [level, setLevel] = useState(6);
+  const [partSize, setPartSize] = useState(0);
+  const [compressionPassword, setCompressionPassword] = useState('');
+  const [vault, setVault] = useState(/** @type {Directory | null} */ (null));
+  const vaultRoot = useRef(/** @type {Directory | null} */ (null));
+  const vaultWriting = useRef(false);
   const [busy, setBusy] = useState(false);
   const [canCancel, setCanCancel] = useState(false);
   const [cancelRequested, setCancelRequested] = useState(false);
   const [progress, setProgress] = useState(/** @type {number|null} */ (null));
   const [status, setStatus] = useState(INITIAL_STATUS);
   const [output, setOutput] = useState(
-    /** @type {{uri: string, directory?: import('expo-file-system').Directory}|null} */ (null)
+    /** @type {{uri?: string, directory?: Directory, parts?: import('expo-file-system').File[]}|null} */ (null)
   );
   const operation = useRef(/** @type {AbortController|null} */ (null));
   const [passwordPrompt, setPasswordPrompt] = useState(/** @type {string|null} */ (null));
@@ -87,20 +113,62 @@ export default function App() {
   );
   const [extractionLocation, setExtractionLocation] = useState('');
   const currentMode = MODES[mode];
+  const activeTool = TOOLS.find(({ key }) => tool === key);
 
-  /** @param {'compress'|'extract'|'preview'} nextMode */
-  function changeMode(nextMode) {
-    if (operation.current) return;
-    setMode(nextMode);
+  /** @param {string|null} password */
+  const closePasswordPrompt = useCallback((password) => {
+    const resolve = passwordResponse.current;
+    if (!resolve) return;
+    passwordResponse.current = null;
+    setPasswordInput('');
+    setPasswordPrompt(null);
+    resolve(password);
+  }, []);
+
+  const lockVault = useCallback(() => {
+    vaultRoot.current = null;
+    setVault(null);
+    if (vaultWriting.current) {
+      operation.current?.abort();
+      closePasswordPrompt(null);
+    }
+  }, [closePasswordPrompt]);
+
+  useEffect(() => {
+    const listener = AppState.addEventListener('change', (state) => {
+      if (state !== 'active') lockVault();
+    });
+    return () => listener.remove();
+  }, [lockVault]);
+
+  function resetResult() {
     setStatus(INITIAL_STATUS);
     setOutput(null);
     setProgress(null);
     setExtractionLocation('');
   }
 
+  /** @param {Tool} key */
+  function changeTool(key) {
+    if (operation.current) return;
+    if (tool === 'vault') lockVault();
+    setTool(tool === key ? null : key);
+    resetResult();
+  }
+
+  /** @param {'compress'|'extract'|'preview'} nextMode */
+  function changeMode(nextMode) {
+    if (operation.current) return;
+    if (tool === 'vault') lockVault();
+    setTool(null);
+    setMode(nextMode);
+    resetResult();
+  }
+
   function cancelOperation() {
     setCancelRequested(true);
     operation.current?.abort();
+    closePasswordPrompt(null);
   }
 
   /** @param {string} message */
@@ -112,38 +180,63 @@ export default function App() {
     });
   }
 
-  /** @param {string|null} password */
-  function closePasswordPrompt(password) {
-    const resolve = passwordResponse.current;
-    if (!resolve) return;
-    passwordResponse.current = null;
-    setPasswordInput('');
-    setPasswordPrompt(null);
-    resolve(password);
+  /** @param {AbortSignal} signal */
+  async function authenticateVault(signal) {
+    if (vaultRoot.current) return vaultRoot.current;
+    if (!(await LocalAuthentication.hasHardwareAsync()) || !(await LocalAuthentication.isEnrolledAsync())) {
+      throw new Error('Configura Face ID o Touch ID en los ajustes del dispositivo.');
+    }
+    const result = await LocalAuthentication.authenticateAsync({
+      promptMessage: 'Abrir bóveda privada',
+      cancelLabel: 'Cancelar',
+      disableDeviceFallback: true,
+      biometricsSecurityLevel: 'strong',
+    });
+    signal.throwIfAborted();
+    if (!result.success || AppState.currentState === 'background') throw new Error('La autenticación no se completó.');
+    const root = await getPrivateVault();
+    signal.throwIfAborted();
+    if (AppState.currentState === 'background') throw new Error('Vuelve a activar la app para abrir la bóveda.');
+    vaultRoot.current = root;
+    setVault(root);
+    return root;
+  }
+
+  async function unlockVault() {
+    if (operation.current) return;
+    const controller = new AbortController();
+    operation.current = controller;
+    setBusy(true);
+    try {
+      await authenticateVault(controller.signal);
+      resetResult();
+    } catch (error) {
+      setStatus({ type: 'error', title: 'Bóveda bloqueada', detail: getErrorMessage(error) });
+    } finally {
+      operation.current = null;
+      setBusy(false);
+    }
   }
 
   /**
-   * @param {import('expo-document-picker').DocumentPickerAsset} asset
-   * @param {'zip'|'rar'} format
+   * @template T
    * @param {AbortController} controller
-   * @param {(progress: import('./zipArchives').ArchiveProgress) => void} onProgress
+   * @param {(password: string) => Promise<T>} run
    */
-  async function extractWithPassword(asset, format, controller, onProgress) {
+  async function withPassword(controller, run) {
     let password = '';
     for (;;) {
       try {
-        return await extractSelectedArchive(asset, format, controller.signal, onProgress, password, setExtractionLocation);
+        return await run(password);
       } catch (error) {
         controller.signal.throwIfAborted();
-        const code = error?.code;
-        if (format !== 'rar' || (code !== 'RAR_PASSWORD_REQUIRED' && code !== 'RAR_WRONG_PASSWORD')) {
-          throw error;
-        }
+        const challenge = passwordChallenge(error);
+        if (!challenge) throw error;
         setExtractionLocation('');
         setProgress(null);
-        password = await requestPassword(code === 'RAR_WRONG_PASSWORD'
+        password = await requestPassword(challenge === 'incorrect'
           ? 'La contraseña es incorrecta. Inténtalo de nuevo.'
-          : 'Introduce la contraseña para extraer este RAR.');
+          : 'Introduce la contraseña de este comprimido.');
         if (password === null) {
           controller.abort();
           controller.signal.throwIfAborted();
@@ -152,71 +245,73 @@ export default function App() {
     }
   }
 
-  async function startOperation() {
+  /**
+   * @param {{split?: boolean, remote?: PreviewSource, remotePreview?: boolean}} [options]
+   */
+  async function startOperation({ split = false, remote, remotePreview = false } = {}) {
     if (operation.current) return;
     const controller = new AbortController();
     operation.current = controller;
     setBusy(true);
-    setProgress(null);
-    setOutput(null);
-    setExtractionLocation('');
-    setStatus({
-      type: 'working',
-      title: 'Selecciona el contenido',
-      detail: currentMode.description,
-    });
+    resetResult();
+
+    const compressing = !tool && mode === 'compress';
+    const previewing = remote ? remotePreview : !tool && mode === 'preview';
+    setStatus({ type: 'working', title: remote ? 'Abriendo archivo remoto' : 'Selecciona el contenido',
+      detail: activeTool?.description ?? currentMode.description });
     let assets = /** @type {import('expo-document-picker').DocumentPickerAsset[]} */ ([]);
-    /** @type {import('./previewSource').PreviewSource|null} */
-    let pendingPreview = null;
+    /** @type {PreviewSource|null} */
+    let pending = remote ?? null;
     try {
-      if (mode === 'preview') {
-        pendingPreview = await pickArchiveForPreview(controller.signal);
-        if (!pendingPreview) {
-          setStatus({ type: 'idle', title: 'Operación cancelada', detail: 'No se seleccionó ningún archivo.' });
-          return;
+      if (compressing || split) {
+        const picked = await DocumentPicker.getDocumentAsync({
+          type: '*/*', multiple: true, copyToCacheDirectory: true,
+        });
+        if (!picked.canceled) {
+          assets = picked.assets;
+          if (split) {
+            const volumes = orderZipVolumes(assets);
+            pending = { ...volumes.at(-1), parts: volumes.map(({ uri }) => uri), async release() { removePickerCopies(picked.assets); } };
+            assets = [];
+          }
         }
-        const extension = getArchiveExtension(pendingPreview.name);
-        if (!['zip', 'cbz', 'rar', 'cbr'].includes(extension)) {
-          throw new Error('Selecciona un archivo ZIP, CBZ, RAR o CBR.');
-        }
-        setPreview({ asset: pendingPreview, format: ['zip', 'cbz'].includes(extension) ? 'zip' : 'rar' });
-        pendingPreview = null;
-        setStatus(INITIAL_STATUS);
-        return;
+      } else if (!pending) {
+        pending = await pickArchiveForPreview(controller.signal);
       }
-      const selection = await DocumentPicker.getDocumentAsync({
-        type: '*/*',
-        multiple: mode === 'compress',
-        copyToCacheDirectory: true,
-      });
-      if (selection.canceled) {
+      controller.signal.throwIfAborted();
+      if (!assets.length && !pending) {
         setStatus({ type: 'idle', title: 'Operación cancelada', detail: 'No se seleccionó ningún archivo.' });
         return;
       }
-      assets = selection.assets;
       setCanCancel(true);
-      if (mode === 'compress') {
+      if (compressing) {
         setStatus({ type: 'working', title: 'Comprimiendo archivos', detail: 'Creando el archivo ZIP.' });
-        const file = await compressSelectedFiles(assets, controller.signal,
-          (done, total) => setProgress(Math.floor(done / total * 99)));
-        setOutput({ uri: file.uri });
+        const files = await compressSelectedFiles(assets, controller.signal,
+          (done, total) => setProgress(Math.floor(done / total * 99)), { level, password: compressionPassword, partSize });
+        setCompressionPassword('');
+        setOutput(files.length > 1 ? { parts: files } : { uri: files[0].uri });
         setStatus({
           type: 'success',
-          title: 'Archivo ZIP creado',
-          detail: Platform.OS === 'ios'
-            ? `Disponible en Archivos > En mi iPhone > Descompresor como ${file.name}.`
-            : 'Abre «Compartir resultado» para guardar o enviar el ZIP.',
+          title: files.length > 1 ? 'ZIP dividido creado' : 'Archivo ZIP creado',
+          detail: files.length > 1 ? `${files.length} partes guardadas en Extracciones. Selecciona cada parte para compartirla.`
+            : Platform.OS === 'ios'
+              ? `Disponible en Archivos > En mi iPhone > Descompresor como ${files[0].name}.`
+              : 'Abre «Compartir resultado» para guardar o enviar el ZIP.',
         });
       } else {
-        const asset = assets[0];
+        const asset = pending;
         const extension = getArchiveExtension(asset.name);
         const format = ['zip', 'cbz'].includes(extension) ? 'zip' : 'rar';
-        if (!['zip', 'cbz', 'rar', 'cbr'].includes(extension)) {
-          throw new Error('Selecciona un archivo ZIP, CBZ, RAR o CBR.');
+        if (!['zip', 'cbz', 'rar', 'cbr'].includes(extension)) throw new Error('Selecciona un archivo ZIP, CBZ, RAR o CBR.');
+        if (previewing) {
+          setPreview({ asset, format });
+          pending = null;
+          resetResult();
+          return;
         }
-        setStatus({ type: 'working', title: 'Preparando extracción', detail: asset.name });
-        let lastProgressUpdate = Date.now();
-        const { directory, count } = await extractWithPassword(asset, format, controller, (progress) => {
+        let lastProgressUpdate = 0;
+        /** @param {import('./zipArchives').ArchiveProgress} progress */
+        function report(progress) {
           const now = Date.now();
           if (now - lastProgressUpdate < 250 && progress.completed !== progress.entries) return;
           lastProgressUpdate = now;
@@ -226,22 +321,38 @@ export default function App() {
           setProgress(Math.min(99, Math.floor(fraction * 100)));
           const mib = progress.written / (1024 * 1024);
           const size = mib >= 1024 ? `${(mib / 1024).toFixed(1)} GiB` : `${Math.floor(mib)} MiB`;
-          setStatus({
-            type: 'working',
-            title: 'Extrayendo archivos',
+          setStatus({ type: 'working', title: tool === 'verify' ? 'Verificando entradas' : 'Extrayendo archivos',
             detail: `${size} · ${progress.completed} de ${progress.entries} entradas` +
-              (progress.name ? `\n${progress.name}` : ''),
+              (progress.name && tool !== 'vault' ? `
+${progress.name}` : '') });
+        }
+
+        if (tool === 'verify') {
+          setStatus({ type: 'working', title: 'Verificando comprimido', detail: asset.name });
+          const count = await withPassword(controller, (password) =>
+            verifySelectedArchive(asset, format, controller.signal, password, report));
+          setStatus({ type: 'success', title: 'Integridad verificada', detail: `${count} archivos comprobados.` });
+        } else if (tool === 'recover') {
+          if (format !== 'zip') throw new Error('La recuperación de entradas está disponible para ZIP y CBZ.');
+          setStatus({ type: 'working', title: 'Recuperando entradas', detail: asset.name });
+          const result = await withPassword(controller, (password) => recoverSelectedZip(asset, controller.signal, password));
+          setStatus({ type: 'success', title: 'Resultado de la recuperación',
+            detail: `${result.recovered} archivos guardados en Extracciones. ${result.skipped} archivos descartados por errores de lectura o integridad.` });
+          setOutput({ directory: result.directory });
+        } else {
+          const privateDirectory = tool === 'vault' ? await authenticateVault(controller.signal) : undefined;
+          vaultWriting.current = !!privateDirectory;
+          setStatus({ type: 'working', title: 'Preparando extracción', detail: privateDirectory ? 'Destino privado' : asset.name });
+          const { directory, count } = await withPassword(controller, (password) =>
+            extractSelectedArchive(asset, format, controller.signal, report, password, setExtractionLocation, privateDirectory));
+          if (!privateDirectory) setOutput({ directory });
+          setStatus({
+            type: 'success',
+            title: privateDirectory ? 'Archivos guardados en la bóveda' : 'Archivo extraído',
+            detail: `${count} ${count === 1 ? 'archivo extraído' : 'archivos extraídos'}.` +
+              (privateDirectory ? '' : ` Disponible en Archivos > Descompresor > ${directory.name}.`),
           });
-        });
-        setOutput({ uri: directory.uri, directory });
-        setStatus({
-          type: 'success',
-          title: 'Archivo extraído',
-          detail: `${count} ${count === 1 ? 'archivo extraído' : 'archivos extraídos'}. ` +
-            (Platform.OS === 'ios'
-              ? `Disponible en Archivos > En mi iPhone > Descompresor > Extracciones > ${directory.name}.`
-              : `Disponible en Archivos > Descompresor > ${directory.name}. También puedes compartirla como ZIP.`),
-        });
+        }
       }
       setProgress(100);
     } catch (error) {
@@ -249,12 +360,12 @@ export default function App() {
         ? { type: 'idle', title: 'Operación cancelada', detail: 'Se descartó el resultado pendiente.' }
         : {
           type: 'error',
-          title: mode === 'compress' ? 'No se pudo comprimir'
-            : mode === 'preview' ? 'No se pudo abrir el comprimido' : 'No se pudo extraer',
-          detail: getErrorMessage(error),
+          title: compressing ? 'No se pudo comprimir' : 'No se pudo completar la operación',
+          detail: tool === 'vault' && !vaultRoot.current ? 'Desbloquea la bóveda para continuar.' : getErrorMessage(error),
         });
     } finally {
-      if (pendingPreview) await pendingPreview.release().catch(() => undefined);
+      vaultWriting.current = false;
+      if (pending) await pending.release().catch(() => undefined);
       removePickerCopies(assets);
       setExtractionLocation('');
       operation.current = null;
@@ -264,7 +375,18 @@ export default function App() {
     }
   }
 
-  async function shareOutput() {
+  /** @param {string} address @param {string} user @param {string} password @param {boolean} remotePreview */
+  function openWebDav(address, user, password, remotePreview) {
+    try {
+      const remote = webDavArchive(/** @type {typeof fetch} */ (expoFetch), address, { user, password });
+      void startOperation({ remote, remotePreview });
+    } catch (error) {
+      setStatus({ type: 'error', title: 'No se pudo abrir la URL', detail: getErrorMessage(error) });
+    }
+  }
+
+  /** @param {string} [part] */
+  async function shareOutput(part) {
     if (!output || operation.current) return;
     const controller = new AbortController();
     operation.current = controller;
@@ -278,13 +400,13 @@ export default function App() {
       }
       const uri = output.directory
         ? await prepareExtractionForSharing(output.directory, controller.signal)
-        : output.uri;
+        : part ?? output.uri;
       if (controller.signal.aborted) {
         setStatus({ type: 'idle', title: 'Exportación cancelada', detail: 'Puedes volver a compartir el resultado.' });
         return;
       }
       setCanCancel(false);
-      await Sharing.shareAsync(uri, { mimeType: 'application/zip' });
+      await Sharing.shareAsync(uri, { mimeType: part ? 'application/octet-stream' : 'application/zip' });
       setProgress(100);
       setStatus({ type: 'success', title: 'Resultado disponible', detail: 'Puedes volver a compartirlo en cualquier momento.' });
     } catch (error) {
@@ -316,10 +438,10 @@ export default function App() {
               style={styles.passwordBackdrop}
             >
               <View style={[styles.statusCard, styles.passwordCard]} accessibilityViewIsModal>
-                <Text accessibilityRole="header" style={styles.statusTitle}>Contraseña del RAR</Text>
+                <Text accessibilityRole="header" style={styles.statusTitle}>Contraseña del comprimido</Text>
                 <Text style={styles.statusDetail} accessibilityLiveRegion="polite">{passwordPrompt}</Text>
                 <TextInput
-                  accessibilityLabel="Contraseña del RAR"
+                  accessibilityLabel="Contraseña del comprimido"
                   autoFocus
                   secureTextEntry
                   autoComplete="off"
@@ -339,14 +461,14 @@ export default function App() {
                   onPress={() => closePasswordPrompt(passwordInput)}
                   style={[styles.shareButton, !passwordInput && styles.buttonDisabled]}
                 >
-                  <Text style={styles.shareButtonText}>Extraer</Text>
+                  <Text style={styles.shareButtonText}>Continuar</Text>
                 </Pressable>
                 <Pressable
                   accessibilityRole="button"
                   onPress={() => closePasswordPrompt(null)}
                   style={styles.passwordCancel}
                 >
-                  <Text style={styles.primaryButtonText}>Cancelar</Text>
+                  <Text style={[styles.primaryButtonText, styles.passwordCancelText]}>Cancelar</Text>
                 </Pressable>
               </View>
             </KeyboardAvoidingView>
@@ -371,18 +493,18 @@ export default function App() {
             <Pressable
               key={key}
               accessibilityRole="button"
-              accessibilityState={{ selected: mode === key, disabled: busy }}
+              accessibilityState={{ selected: !tool && mode === key, disabled: busy }}
               disabled={busy}
               onPress={() => changeMode(key)}
               style={[
                 styles.segment,
-                mode === key && styles.segmentSelected,
+                !tool && mode === key && styles.segmentSelected,
               ]}
             >
               <Text
                 style={[
                   styles.segmentText,
-                  mode === key && styles.segmentTextSelected,
+                  !tool && mode === key && styles.segmentTextSelected,
                 ]}
               >
                 {MODES[key].label}
@@ -391,42 +513,43 @@ export default function App() {
           ))}
         </View>
 
+        <View style={styles.tools}>
+          {TOOLS.map(({ key, label }) => (
+            <ToolButton key={key} label={label} selected={tool === key} disabled={busy} onPress={() => changeTool(key)} />
+          ))}
+        </View>
+
         <View style={styles.actionCard}>
-          <View style={styles.cardTopRow}>
-            <Text style={styles.cardNumber}>01</Text>
-            <View style={styles.formatRow}>
-              {currentMode.formats.map((format) => (
-                <View key={format} style={styles.formatTag}>
-                  <Text style={styles.formatTagText}>{format}</Text>
-                </View>
-              ))}
-            </View>
-          </View>
+          <Text style={styles.cardTitle}>{activeTool?.label ?? currentMode.title}</Text>
+          <Text style={styles.cardDescription}>{activeTool?.description ?? currentMode.description}</Text>
 
-          <Text style={styles.cardTitle}>{currentMode.title}</Text>
-          <Text style={styles.cardDescription}>
-            {currentMode.description}
-          </Text>
-
-          <Pressable
-            accessibilityRole="button"
-            disabled={busy}
-            onPress={startOperation}
-            style={({ pressed }) => [
-              styles.primaryButton,
-              pressed && styles.buttonPressed,
-              busy && styles.buttonDisabled,
-            ]}
-          >
-            {busy ? (
-              <ActivityIndicator color="#000" />
-            ) : (
+          {!tool && mode === 'compress' && (
+            <CompressionOptions level={level} partSize={partSize} password={compressionPassword} disabled={busy}
+              onLevel={setLevel} onPartSize={setPartSize} onPassword={setCompressionPassword} />
+          )}
+          {tool === 'cloud' && <WebDavOptions busy={busy} onOpen={openWebDav} />}
+          {tool === 'wifi' && <WifiOptions />}
+          {tool === 'vault' && (vault ? (
+            <>
+              <ToolButton label="Bloquear bóveda" onPress={lockVault} />
+              <VaultFiles root={vault} />
+            </>
+          ) : <ToolButton label="Desbloquear bóveda" disabled={busy} onPress={unlockVault} />)}
+          {(!tool || tool === 'verify' || tool === 'recover' || (tool === 'vault' && vault)) && (
+            <Pressable
+              accessibilityRole="button"
+              disabled={busy}
+              onPress={() => startOperation()}
+              style={({ pressed }) => [styles.primaryButton, pressed && styles.buttonPressed, busy && styles.buttonDisabled]}
+            >
               <Text style={styles.primaryButtonText}>
-                {currentMode.action}
+                {tool === 'vault' ? 'Extraer en la bóveda' : tool ? 'Seleccionar comprimido' : currentMode.action}
               </Text>
-            )}
-          </Pressable>
-
+            </Pressable>
+          )}
+          {((!tool && mode !== 'compress') || tool === 'verify' || tool === 'recover' || (tool === 'vault' && vault)) && (
+            <ToolButton label="Seleccionar todos los volúmenes ZIP" disabled={busy} onPress={() => startOperation({ split: true })} />
+          )}
         </View>
 
         <View
@@ -483,10 +606,13 @@ export default function App() {
             </Pressable>
           ) : null}
 
-          {output && !busy ? (
+          {output?.parts && !busy && output.parts.map((part) => (
+            <ToolButton key={part.uri} label={'Compartir ' + part.name} onPress={() => shareOutput(part.uri)} />
+          ))}
+          {output && !output.parts && !busy ? (
             <Pressable
               accessibilityRole="button"
-              onPress={shareOutput}
+              onPress={() => shareOutput()}
               style={({ pressed }) => [
                 styles.shareButton,
                 pressed && styles.buttonPressed,
@@ -500,7 +626,7 @@ export default function App() {
         <View style={styles.footer}>
           <View style={styles.footerDot} />
           <Text style={styles.footerText}>
-            Procesamiento local · tus archivos no se suben
+            Compresión, extracción y vista previa en el dispositivo
           </Text>
         </View>
         </ScrollView>
@@ -567,60 +693,36 @@ const styles = StyleSheet.create({
   segmentTextSelected: {
     color: '#fff',
   },
+  tools: { flexDirection: 'row', flexWrap: 'wrap', gap: 8, marginBottom: 18 },
   actionCard: {
-    backgroundColor: '#000',
+    backgroundColor: '#f5f5f5',
+    borderColor: '#ddd',
+    borderWidth: 1,
     borderRadius: 24,
-    padding: 24,
-  },
-  cardTopRow: {
-    alignItems: 'center',
-    flexDirection: 'row',
-    justifyContent: 'space-between',
-    marginBottom: 28,
-  },
-  cardNumber: {
-    color: '#777',
-    fontSize: 12,
-    fontWeight: '700',
-  },
-  formatRow: {
-    flexDirection: 'row',
-    gap: 6,
-  },
-  formatTag: {
-    backgroundColor: '#fff',
-    borderRadius: 6,
-    paddingHorizontal: 9,
-    paddingVertical: 5,
-  },
-  formatTagText: {
-    color: '#000',
-    fontSize: 10,
-    fontWeight: '900',
+    padding: 20,
+    gap: 12,
   },
   cardTitle: {
-    color: '#fff',
+    color: '#111',
     fontSize: 28,
     fontWeight: '800',
     letterSpacing: -0.5,
   },
   cardDescription: {
-    color: '#bbb',
+    color: '#555',
     fontSize: 15,
     lineHeight: 22,
-    marginTop: 10,
   },
   primaryButton: {
     alignItems: 'center',
-    backgroundColor: '#fff',
+    backgroundColor: '#111',
     borderRadius: 14,
     justifyContent: 'center',
-    marginTop: 28,
     minHeight: 56,
     paddingHorizontal: 18,
   },
   primaryButtonText: {
-    color: '#000',
+    color: '#fff',
     fontSize: 15,
     fontWeight: '800',
   },
@@ -649,6 +751,7 @@ const styles = StyleSheet.create({
     borderColor: '#777',
     borderRadius: 8,
   },
+  passwordCancelText: { color: '#111' },
   passwordCancel: {
     minHeight: 44,
     alignItems: 'center',

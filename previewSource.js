@@ -10,7 +10,7 @@ const MAX_INDEX_READ = 16 * 1024 * 1024;
 export const PREVIEW_SOURCE = 'preview-session';
 
 /** @typedef {typeof import('react-native-unarchive')} NativeArchive */
-/** @typedef {{name: string, uri: string, size?: number, direct?: boolean, release: () => Promise<void>}} PreviewSource */
+/** @typedef {{name: string, uri: string, size?: number, direct?: boolean, parts?: string[], openReader?: (signal: AbortSignal) => Promise<import('./zipArchives').ArchiveReader & {close?: () => void}>, release: () => Promise<void>}} PreviewSource */
 
 /**
  * @param {AbortSignal} signal

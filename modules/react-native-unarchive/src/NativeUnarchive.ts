@@ -6,6 +6,9 @@ export interface Spec extends TurboModule {
   readPreviewSource(offset: number, length: number): Promise<string>;
   closePreviewSource(): Promise<void>;
   inspect(archivePath: string, password: string): Promise<string>;
+  verifyRar(archivePath: string, password: string): Promise<number>;
+  privateVaultPath(): Promise<string>;
+  protectVaultContents(path: string): Promise<void>;
   unarchive(
     archivePath: string, outputPath: string, maximumBytes: number,
     password: string, entryIndex: number, visiblePath: string, prefixBytes: number

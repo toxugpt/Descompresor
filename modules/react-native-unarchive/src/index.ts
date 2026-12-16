@@ -5,6 +5,9 @@ export const openPreviewSource = (uri: string) => Unarchive.openPreviewSource(ur
 export const readPreviewSource = (offset: number, length: number) => Unarchive.readPreviewSource(offset, length);
 export const closePreviewSource = () => Unarchive.closePreviewSource();
 export const inspect = (archivePath: string, password: string) => Unarchive.inspect(archivePath, password);
+export const verifyRar = (archivePath: string, password: string) => Unarchive.verifyRar(archivePath, password);
+export const privateVaultPath = () => Unarchive.privateVaultPath();
+export const protectVaultContents = (path: string) => Unarchive.protectVaultContents(path);
 export const unarchive = (
   archivePath: string, outputPath: string, maximumBytes: number,
   password: string, entryIndex: number, visiblePath: string, prefixBytes = 0

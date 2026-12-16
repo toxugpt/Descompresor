@@ -2,7 +2,9 @@
   <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
   <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
 
-  <application>
+  <application
+    android:fullBackupContent="@xml/descompresor_backup_rules"
+    android:dataExtractionRules="@xml/descompresor_data_extraction_rules">
     <service
       android:name="com.unarchive.ExtractionService"
       android:exported="false"

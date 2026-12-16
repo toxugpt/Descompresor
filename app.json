@@ -25,7 +25,13 @@
         }
       ],
       "expo-video",
-      "expo-image"
+      "expo-image",
+      [
+        "expo-local-authentication",
+        {
+          "faceIDPermission": "Permite a Descompresor usar Face ID para abrir tu bóveda privada."
+        }
+      ]
     ],
     "android": {
       "package": "com.toxugptprompt.Descompresor"
@@ -38,7 +44,8 @@
         ],
         "UIBackgroundModes": [
           "processing"
-        ]
+        ],
+        "NSLocalNetworkUsageDescription": "Descompresor usa la red local para transferir archivos entre este iPhone y tu ordenador."
       }
     },
     "extra": {

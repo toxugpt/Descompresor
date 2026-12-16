@@ -36,6 +36,7 @@ struct ExtractState {
   bool askedForPassword = false;
   bool passwordError = false;
   bool writeFailed = false;
+  bool verifyOnly = false;
   uint64_t total = 0;
   uint64_t expected = 0;
   uint64_t written = 0;
@@ -55,7 +56,7 @@ int CALLBACK receiveRarData(UINT message, LPARAM userData, LPARAM data, LPARAM l
     destination[state.password.length / sizeof(wchar_t)] = L'\0';
     return 0;
   }
-  if (message != UCM_PROCESSDATA || length < 0 || state.descriptor < 0) return -1;
+  if (message != UCM_PROCESSDATA || length < 0 || (!state.verifyOnly && state.descriptor < 0)) return -1;
   uint64_t size = static_cast<uint64_t>(length);
   uint64_t toStore = state.prefixBytes ? std::min(size, state.prefixBytes - state.stored) : size;
   if (size > state.expected - state.written || toStore > state.limit - state.total) {
@@ -64,7 +65,7 @@ int CALLBACK receiveRarData(UINT message, LPARAM userData, LPARAM data, LPARAM l
   }
 
   auto *buffer = reinterpret_cast<const char *>(data);
-  length = static_cast<LPARAM>(toStore);
+  length = state.verifyOnly ? 0 : static_cast<LPARAM>(toStore);
   while (length > 0) {
     auto written = write(state.descriptor, buffer, length);
     if (written < 0 && errno == EINTR) continue;
@@ -216,7 +217,7 @@ NSNumber *processRar(NSString *source, NSString *output, NSString *visible, NSIn
         break;
       }
       NSString *parent = directory ? (published ?: destination) : [destination stringByDeletingLastPathComponent];
-      if (![manager createDirectoryAtPath:parent withIntermediateDirectories:YES attributes:nil error:nullptr]) {
+      if (!state.verifyOnly && ![manager createDirectoryAtPath:parent withIntermediateDirectories:YES attributes:nil error:nullptr]) {
         *message = @"No se pudo crear una carpeta del RAR.";
         break;
       }
@@ -239,14 +240,16 @@ NSNumber *processRar(NSString *source, NSString *output, NSString *visible, NSIn
         *message = @"La extracción supera el límite de espacio disponible.";
         break;
       }
-      state.descriptor = open(destination.fileSystemRepresentation, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
-      if (state.descriptor < 0) {
-        *message = @"No se pudo crear un archivo del RAR.";
-        break;
+      if (!state.verifyOnly) {
+        state.descriptor = open(destination.fileSystemRepresentation, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
+        if (state.descriptor < 0) {
+          *message = @"No se pudo crear un archivo del RAR.";
+          break;
+        }
       }
       // Test mode streams and verifies the entry without letting UnRAR resolve an output path.
       result = RARProcessFile(archive, RAR_TEST, nullptr, nullptr);
-      int closeResult = close(state.descriptor);
+      int closeResult = state.verifyOnly ? 0 : close(state.descriptor);
       state.descriptor = -1;
       if (state.prefixReached && closeResult == 0 && !state.cancelled->load()) {
         RARCloseArchive(archive);
@@ -274,6 +277,12 @@ NSNumber *processRar(NSString *source, NSString *output, NSString *visible, NSIn
   }
   RARCloseArchive(archive);
   return nil;
+}
+
+NSURL *vaultURL(void) {
+  NSURL *support = [NSFileManager.defaultManager URLsForDirectory:NSApplicationSupportDirectory
+                                                       inDomains:NSUserDomainMask].firstObject;
+  return [support URLByAppendingPathComponent:@"DescompresorVault" isDirectory:YES];
 }
 
 } // namespace
@@ -317,6 +326,7 @@ RCT_EXPORT_MODULE(Unarchive)
           entryIndex:(double)entryIndex
          visiblePath:(NSString *)visiblePath
         prefixBytes:(double)prefixBytes
+         verifyOnly:(BOOL)verifyOnly
              resolve:(RCTPromiseResolveBlock)resolve
               reject:(RCTPromiseRejectBlock)reject {
   bool idle = false;
@@ -336,7 +346,7 @@ RCT_EXPORT_MODULE(Unarchive)
       BOOL directPreview = [archivePath isEqualToString:@"preview-session"];
       NSURL *selectedURL = directPreview ? self->_previewSource.fileURL : nil;
       NSString *source = [(directPreview ? selectedURL.path : archivePath) stringByResolvingSymlinksInPath];
-      unsigned maxEntries = directPreview || entryIndex >= 0 ? MaxPreviewEntries : MaxEntries;
+      unsigned maxEntries = (!outputPath && !verifyOnly) || entryIndex >= 0 ? MaxPreviewEntries : MaxEntries;
       NSString *message = @"No se pudo procesar el archivo RAR.";
       id value = nil;
       NSData *passwordBytes = [password dataUsingEncoding:NSUTF32LittleEndianStringEncoding];
@@ -347,16 +357,20 @@ RCT_EXPORT_MODULE(Unarchive)
           [password rangeOfCharacterFromSet:[NSCharacterSet characterSetWithRange:NSMakeRange(0, 1)]].location != NSNotFound) {
         message = @"La contraseña contiene caracteres no admitidos o es demasiado larga.";
       } else if ((!directPreview && ![source hasPrefix:[cache stringByAppendingString:@"/DocumentPicker/"]]) ||
-          (directPreview && (!selectedURL || (outputPath && (entryIndex < 0 || visiblePath.length)))) ||
+          (directPreview && !selectedURL) ||
           ![attributes[NSFileType] isEqualToString:NSFileTypeRegular] || !inputSize || inputSize > MaxJSInteger) {
         message = @"Se necesita una copia local válida del archivo RAR.";
       } else if (!outputPath) {
-        auto listing = [NSMutableArray array];
-        ExtractState state{&self->_cancelled, &self->_expired, &self->_progress, &self->_completed, 0, passwordBytes};
+        auto listing = verifyOnly ? nil : [NSMutableArray array];
+        ExtractState state{&self->_cancelled, &self->_expired, &self->_progress, &self->_completed, MaxJSInteger, passwordBytes};
+        state.verifyOnly = verifyOnly;
         NSString *indexRoot = [cache stringByAppendingPathComponent:@"descompresor-index"];
-        if (processRar(source, indexRoot, nil, -1, listing, maxEntries, state, &message)) {
+        NSNumber *processed = processRar(source, indexRoot, nil, -1, listing, maxEntries, state, &message);
+        if (processed && listing) {
           NSData *data = [NSJSONSerialization dataWithJSONObject:listing options:0 error:nullptr];
           value = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
+        } else if (processed) {
+          value = processed;
         }
         passwordError = state.passwordError;
       } else {
@@ -421,7 +435,56 @@ RCT_EXPORT_MODULE(Unarchive)
 - (void)inspect:(NSString *)archivePath password:(NSString *)password
         resolve:(RCTPromiseResolveBlock)resolve reject:(RCTPromiseRejectBlock)reject {
   [self runArchive:archivePath outputPath:nil maximumBytes:0 password:password entryIndex:-1
-       visiblePath:nil prefixBytes:0 resolve:resolve reject:reject];
+       visiblePath:nil prefixBytes:0 verifyOnly:NO resolve:resolve reject:reject];
+}
+
+- (void)verifyRar:(NSString *)archivePath password:(NSString *)password
+          resolve:(RCTPromiseResolveBlock)resolve reject:(RCTPromiseRejectBlock)reject {
+  [self runArchive:archivePath outputPath:nil maximumBytes:0 password:password entryIndex:-1
+       visiblePath:nil prefixBytes:0 verifyOnly:YES resolve:resolve reject:reject];
+}
+
+- (void)privateVaultPath:(RCTPromiseResolveBlock)resolve reject:(RCTPromiseRejectBlock)reject {
+  NSURL *vault = vaultURL();
+  NSError *error = nil;
+  if (![NSFileManager.defaultManager createDirectoryAtURL:vault withIntermediateDirectories:YES
+      attributes:@{NSFileProtectionKey: NSFileProtectionComplete} error:&error] ||
+      ![vault setResourceValue:@YES forKey:NSURLIsExcludedFromBackupKey error:&error]) {
+    reject(@"VAULT_PATH", @"No se pudo abrir la bóveda.", error);
+    return;
+  }
+  resolve(vault.absoluteString);
+}
+
+- (void)protectVaultContents:(NSString *)path resolve:(RCTPromiseResolveBlock)resolve reject:(RCTPromiseRejectBlock)reject {
+  NSString *root = [vaultURL().path stringByResolvingSymlinksInPath];
+  NSString *folder = [path stringByResolvingSymlinksInPath];
+  if (![[folder stringByDeletingLastPathComponent] isEqualToString:root] ||
+      ![folder.lastPathComponent hasPrefix:@".en-curso-"]) {
+    reject(@"VAULT_PATH", @"Carpeta temporal de la bóveda no válida.", nil);
+    return;
+  }
+  dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+    NSFileManager *manager = NSFileManager.defaultManager;
+    NSError *error = nil;
+    NSDictionary *protection = @{NSFileProtectionKey: NSFileProtectionComplete};
+    if (![manager setAttributes:protection ofItemAtPath:folder error:&error]) {
+      reject(@"VAULT_PROTECTION", @"No se pudo proteger la bóveda.", error);
+      return;
+    }
+    __block BOOL failed = NO;
+    NSURL *url = [NSURL fileURLWithPath:folder isDirectory:YES];
+    NSDirectoryEnumerator<NSURL *> *children = [manager enumeratorAtURL:url includingPropertiesForKeys:nil options:0
+      errorHandler:^BOOL(__unused NSURL *failedURL, __unused NSError *enumerationError) { failed = YES; return NO; }];
+    for (NSURL *child in children) {
+      if (![manager setAttributes:protection ofItemAtPath:child.path error:&error]) {
+        failed = YES;
+        break;
+      }
+    }
+    if (failed || !children) reject(@"VAULT_PROTECTION", @"No se pudieron proteger todos los archivos.", error);
+    else resolve(nil);
+  });
 }
 
 - (void)unarchive:(NSString *)archivePath outputPath:(NSString *)outputPath
@@ -429,7 +492,7 @@ RCT_EXPORT_MODULE(Unarchive)
       visiblePath:(NSString *)visiblePath prefixBytes:(double)prefixBytes
           resolve:(RCTPromiseResolveBlock)resolve reject:(RCTPromiseRejectBlock)reject {
   [self runArchive:archivePath outputPath:outputPath maximumBytes:maximumBytes password:password entryIndex:entryIndex
-       visiblePath:visiblePath prefixBytes:prefixBytes resolve:resolve reject:reject];
+       visiblePath:visiblePath prefixBytes:prefixBytes verifyOnly:NO resolve:resolve reject:reject];
 }
 
 - (void)extractionProgress:(RCTPromiseResolveBlock)resolve reject:(RCTPromiseRejectBlock)reject {

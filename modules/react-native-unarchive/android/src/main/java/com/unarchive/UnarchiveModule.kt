@@ -198,13 +198,38 @@ class UnarchiveModule(private val context: ReactApplicationContext) : NativeUnar
       result.toString()
     }
 
+  override fun verifyRar(archivePath: String, password: String, promise: Promise) =
+    runArchive(archivePath, password, promise) { archive ->
+      // A damaged header can yield zero items while opening still reports success.
+      val errors = (archive.getArchiveProperty(PropID.ERROR_FLAGS) as? Number)?.toLong() ?: 0L
+      require(errors == 0L) { "El índice del RAR está dañado o incompleto." }
+      extract(archive, readEntries(archive, false), null, null, MAX_JS_INTEGER, password, 0)
+    }
+
+  override fun privateVaultPath(promise: Promise) {
+    try {
+      val vault = File(context.filesDir, "DescompresorVault")
+      makeDirectory(vault)
+      promise.resolve(android.net.Uri.fromFile(vault).toString())
+    } catch (error: Exception) {
+      promise.reject("VAULT_PATH", "No se pudo abrir la bóveda.", error)
+    }
+  }
+
+  override fun protectVaultContents(path: String, promise: Promise) {
+    val root = File(context.filesDir, "DescompresorVault").canonicalFile
+    val folder = File(path).canonicalFile
+    if (folder.parentFile == root && folder.name.startsWith(".en-curso-") && folder.isDirectory) {
+      promise.resolve(null)
+    } else {
+      promise.reject("VAULT_PATH", "Carpeta temporal de la bóveda no válida.")
+    }
+  }
+
   override fun unarchive(archivePath: String, outputPath: String, maximumBytes: Double, password: String,
                          entryIndex: Double, visiblePath: String, prefixBytes: Double, promise: Promise) =
     runArchive(archivePath, password, promise) { archive ->
       val preview = entryIndex >= 0
-      require(archivePath != PREVIEW_SESSION || (preview && visiblePath.isEmpty())) {
-        "El acceso directo está reservado para la vista previa."
-      }
       require(prefixBytes in 0.0..MAX_TEXT_PREFIX.toDouble() && prefixBytes % 1.0 == 0.0 &&
         (prefixBytes == 0.0 || (preview && visiblePath.isEmpty()))) { "El extracto solicitado no es válido." }
       val cache = context.cacheDir.canonicalFile
@@ -334,7 +359,7 @@ class UnarchiveModule(private val context: ReactApplicationContext) : NativeUnar
     require(directory.mkdirs() || directory.isDirectory) { "No se pudo crear una carpeta del RAR." }
   }
 
-  private fun extract(archive: IInArchive, entries: List<Entry>, output: File, visible: File?, limit: Long, password: String, prefixBytes: Long): Int {
+  private fun extract(archive: IInArchive, entries: List<Entry>, output: File?, visible: File?, limit: Long, password: String, prefixBytes: Long): Int {
     val requestedPrefix = if (prefixBytes > 0) entries.single().takeIf { prefixBytes < it.size } else null
     var declared = 0L
     val files = linkedMapOf<Int, Entry>()
@@ -346,7 +371,7 @@ class UnarchiveModule(private val context: ReactApplicationContext) : NativeUnar
       require(byteCount in 0..(limit - declared)) { "La extracción supera el límite de espacio disponible." }
       declared += byteCount
       if (entry.directory) {
-        makeDirectory(contained(visible ?: output, entry.path))
+        (visible ?: output)?.let { makeDirectory(contained(it, entry.path)) }
         completed++
       } else {
         files[entry.index] = entry
@@ -381,11 +406,13 @@ class UnarchiveModule(private val context: ReactApplicationContext) : NativeUnar
           ensureActive()
           if (mode != ExtractAskMode.EXTRACT) return null
           val entry = files[index] ?: throw SevenZipException("El RAR devolvió una entrada inesperada.")
-          if (stream != null) throw SevenZipException("Hay una escritura RAR pendiente.")
-          val destination = contained(output, entry.path)
-          makeDirectory(destination.parentFile ?: output)
-          if (!destination.createNewFile()) throw SevenZipException("El destino ya existe.")
-          val outputStream = FileOutputStream(destination)
+          if (current != null) throw SevenZipException("Hay una escritura RAR pendiente.")
+          val outputStream = output?.let {
+            val destination = contained(it, entry.path)
+            makeDirectory(destination.parentFile ?: it)
+            if (!destination.createNewFile()) throw SevenZipException("El destino ya existe.")
+            FileOutputStream(destination)
+          }
           stream = outputStream
           current = entry
           entryName = entry.path
@@ -397,7 +424,7 @@ class UnarchiveModule(private val context: ReactApplicationContext) : NativeUnar
             if (data.size.toLong() > entry.size - entryBytes || count.toLong() > limit - written.get()) {
               throw SevenZipException("El tamaño real del RAR excede el límite permitido.")
             }
-            outputStream.write(data, 0, count)
+            outputStream?.write(data, 0, count)
             entryBytes += data.size
             storedBytes += count
             val bytes = written.addAndGet(count.toLong())
@@ -434,7 +461,7 @@ class UnarchiveModule(private val context: ReactApplicationContext) : NativeUnar
             if (visible != null) {
               val destination = contained(visible, entry.path)
               makeDirectory(destination.parentFile ?: visible)
-              Files.move(contained(output, entry.path).toPath(), destination.toPath())
+              Files.move(contained(checkNotNull(output), entry.path).toPath(), destination.toPath())
               ExtractionDocumentsProvider.notifyChanged(context)
             }
             processed++

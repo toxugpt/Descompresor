@@ -6,12 +6,13 @@ import { SafeAreaView } from 'react-native-safe-area-context';
 import { VideoView, useVideoPlayer } from 'expo-video';
 import { inspectSelectedArchive, prepareEntryPreview } from './archiveStorage';
 import utils from './extractionUtils';
+import { passwordChallenge } from './zipArchives';
 
 const { getArchiveExtension, TEXT_PREVIEW_BYTES } = utils;
 const MIB = 1024 ** 2;
 
 /** @param {string} name */
-function previewType(name) {
+export function previewType(name) {
   const extension = getArchiveExtension(name);
   if (/^(jpe?g|png|gif|webp|bmp|heic|heif)$/.test(extension)) return 'image';
   if (/^(mp4|mov|m4v|webm|mkv|3gp)$/.test(extension)) return 'video';
@@ -22,7 +23,7 @@ function previewType(name) {
 }
 
 /** @param {number} size */
-function fileSize(size) {
+export function fileSize(size) {
   if (size >= 1024 ** 3) return `${(size / 1024 ** 3).toFixed(1)} GiB`;
   if (size >= MIB) return `${(size / MIB).toFixed(1)} MiB`;
   if (size >= 1024) return `${(size / 1024).toFixed(1)} KiB`;
@@ -30,7 +31,7 @@ function fileSize(size) {
 }
 
 /** @param {{uri: string}} props */
-function VideoPreview({ uri }) {
+export function VideoPreview({ uri }) {
   const player = useVideoPlayer({ uri });
   const { status } = useEvent(player, 'statusChange', { status: player.status });
   if (status === 'error') return <Text style={styles.error}>Este dispositivo no pudo reproducir el vídeo.</Text>;
@@ -95,8 +96,9 @@ export default function ArchivePreview({ asset, format, onClose }) {
       } catch (failure) {
         releasePreview();
         if (controller.signal.aborted) return;
-        if (failure?.code === 'RAR_PASSWORD_REQUIRED' || failure?.code === 'RAR_WRONG_PASSWORD') {
-          setChallenge({ entry, incorrect: failure.code === 'RAR_WRONG_PASSWORD' });
+        const challenge = passwordChallenge(failure);
+        if (challenge) {
+          setChallenge({ entry, incorrect: challenge === 'incorrect' });
         } else {
           setError(failure instanceof Error ? failure.message : 'No se pudo abrir el archivo.');
         }
@@ -168,10 +170,10 @@ export default function ArchivePreview({ asset, format, onClose }) {
           {challenge && (
             <View style={styles.notice}>
               <Text style={styles.detail}>
-                {challenge.incorrect ? 'La contraseña no abrió este archivo. Inténtalo de nuevo.' : 'Introduce la contraseña del RAR.'}
+                {challenge.incorrect ? 'La contraseña no abrió este archivo. Inténtalo de nuevo.' : 'Introduce la contraseña del comprimido.'}
               </Text>
               <TextInput
-                accessibilityLabel="Contraseña del RAR"
+                accessibilityLabel="Contraseña del comprimido"
                 autoFocus secureTextEntry autoCapitalize="none" autoCorrect={false} autoComplete="off"
                 textContentType="none" maxLength={127} returnKeyType="go" value={passwordInput}
                 onChangeText={setPasswordInput}
