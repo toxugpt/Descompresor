@@ -18,8 +18,8 @@ namespace {
 
 constexpr uint64_t MaxJSInteger = 9007199254740991ULL;
 constexpr unsigned MaxDictionaryKiB = 128 * 1024;
-constexpr unsigned MaxEntries = 4096;
-constexpr unsigned MaxPreviewEntries = 16384;
+constexpr unsigned MaxEntries = 262144;
+constexpr NSUInteger MaxIndexPathBytes = 32 * 1024 * 1024;
 constexpr uint64_t MaxTextPrefix = 1024 * 1024;
 
 struct ExtractState {
@@ -99,49 +99,63 @@ NSString *entryName(const RARHeaderDataEx &header) {
                               encoding:NSUTF8StringEncoding];
 }
 
-NSString *destinationForEntry(NSString *root, NSString *name, BOOL directory,
-                              NSMutableDictionary<NSString *, NSArray *> *paths, unsigned maxEntries) {
+struct RarPaths {
+  NSMutableDictionary<NSString *, NSArray *> *records = [NSMutableDictionary dictionary];
+  NSUInteger keyBytes = 0;
+  NSMutableCharacterSet *invalid = [[NSCharacterSet controlCharacterSet] mutableCopy];
+  NSLocale *locale = [[NSLocale alloc] initWithLocaleIdentifier:@"en_US_POSIX"];
+
+  RarPaths() { [invalid addCharactersInString:@"<>:\"|?*"]; }
+};
+
+struct RarSummary {
+  uint64_t total = 0;
+  unsigned entries = 0;
+};
+
+NSString *validatedEntryPath(NSString *name, BOOL directory, RarPaths &paths, NSString **message) {
   if (!name.length) return nil;
   NSString *path = [name stringByReplacingOccurrencesOfString:@"\\" withString:@"/"];
   if (directory && [path hasSuffix:@"/"]) path = [path substringToIndex:path.length - 1];
   NSArray<NSString *> *parts = [path componentsSeparatedByString:@"/"];
   if (parts.count > 24 || [path lengthOfBytesUsingEncoding:NSUTF8StringEncoding] > 1024) return nil;
-  NSMutableCharacterSet *invalid = [[NSCharacterSet controlCharacterSet] mutableCopy];
-  [invalid addCharactersInString:@"<>:\"|?*"];
-  NSLocale *locale = [[NSLocale alloc] initWithLocaleIdentifier:@"en_US_POSIX"];
   NSString *key = @"";
-  NSString *destination = root;
   for (NSUInteger index = 0; index < parts.count; index++) {
     NSString *part = parts[index];
     if (!part.length || [part hasSuffix:@"."] || [part hasSuffix:@" "] ||
-        [part rangeOfCharacterFromSet:invalid].location != NSNotFound ||
+        [part rangeOfCharacterFromSet:paths.invalid].location != NSNotFound ||
         [part lengthOfBytesUsingEncoding:NSUTF8StringEncoding] > 255) return nil;
 
     NSString *normalized = [part precomposedStringWithCanonicalMapping];
-    normalized = [[normalized uppercaseStringWithLocale:locale] lowercaseStringWithLocale:locale];
+    normalized = [[normalized uppercaseStringWithLocale:paths.locale] lowercaseStringWithLocale:paths.locale];
     key = [key stringByAppendingFormat:@"/%@", normalized];
     BOOL isExplicit = index == parts.count - 1;
     BOOL isDirectory = !isExplicit || directory;
-    NSArray *previous = paths[key];
+    NSArray *previous = paths.records[key];
     if (previous && (![previous[0] isEqualToString:part] || [previous[1] boolValue] != isDirectory ||
                      ([previous[2] boolValue] && isExplicit))) return nil;
-    paths[key] = @[part, @(isDirectory), @(isExplicit || [previous[2] boolValue])];
-    if (paths.count > maxEntries * 2) return nil;
-    destination = [destination stringByAppendingPathComponent:part];
+    if (!previous) {
+      paths.keyBytes += key.length * sizeof(unichar);
+      if (paths.records.count >= MaxEntries * 2 || paths.keyBytes > MaxIndexPathBytes) {
+        *message = @"Las rutas del RAR superan el espacio disponible para su índice.";
+        return nil;
+      }
+    }
+    if (!previous || isExplicit) paths.records[key] = @[part, @(isDirectory), @(isExplicit)];
   }
-  NSString *resolved = [destination stringByResolvingSymlinksInPath];
-  return [resolved hasPrefix:[root stringByAppendingString:@"/"]] ? destination : nil;
+  return path;
 }
 
 NSNumber *processRar(NSString *source, NSString *output, NSString *visible, NSInteger selected,
-                     NSMutableArray *listing, unsigned maxEntries, ExtractState &state, NSString **message) {
+                     NSMutableArray *listing, RarSummary *summary, ExtractState &state, NSString **message) {
   NSMutableData *archiveName = [[source dataUsingEncoding:NSUTF8StringEncoding] mutableCopy];
   // The UnRAR API takes a mutable, null-terminated filename.
   const char terminator = 0;
   [archiveName appendBytes:&terminator length:1];
   RAROpenArchiveDataEx options = {};
   options.ArcName = static_cast<char *>(archiveName.mutableBytes);
-  options.OpenMode = listing ? RAR_OM_LIST : RAR_OM_EXTRACT;
+  const bool indexOnly = listing || summary;
+  options.OpenMode = indexOnly ? RAR_OM_LIST : RAR_OM_EXTRACT;
   options.Callback = receiveRarData;
   options.UserData = reinterpret_cast<LPARAM>(&state);
   auto archive = RAROpenArchiveEx(&options);
@@ -155,7 +169,7 @@ NSNumber *processRar(NSString *source, NSString *output, NSString *visible, NSIn
 
   const BOOL solid = (options.Flags & ROADF_SOLID) != 0;
   NSFileManager *manager = NSFileManager.defaultManager;
-  auto paths = [NSMutableDictionary<NSString *, NSArray *> dictionary];
+  RarPaths paths;
   unsigned entries = 0;
   unsigned files = 0;
   while (!state.cancelled->load() && !state.expired->load()) {
@@ -170,9 +184,13 @@ NSNumber *processRar(NSString *source, NSString *output, NSString *visible, NSIn
         }
         return @(files);
       }
-      if (result != ERAR_SUCCESS || ++entries > maxEntries) {
+      if (result != ERAR_SUCCESS) {
         state.passwordError = result == ERAR_BAD_PASSWORD || result == ERAR_MISSING_PASSWORD;
-        *message = @"El índice del RAR está dañado o tiene demasiadas entradas.";
+        *message = @"El índice del RAR está dañado o incompleto.";
+        break;
+      }
+      if (++entries > MaxEntries) {
+        *message = @"El RAR supera el máximo de 262.144 entradas admitidas.";
         break;
       }
       BOOL directory = (header.Flags & RHDF_DIRECTORY) != 0;
@@ -185,22 +203,30 @@ NSNumber *processRar(NSString *source, NSString *output, NSString *visible, NSIn
         *message = @"El RAR contiene enlaces, archivos especiales o un diccionario demasiado grande.";
         break;
       }
-      NSString *destination = destinationForEntry(output, entryName(header), directory, paths, maxEntries);
-      if (!destination) {
-        *message = @"El RAR contiene rutas no admitidas o duplicadas.";
+      *message = @"El RAR contiene rutas no admitidas o duplicadas.";
+      NSString *relative = validatedEntryPath(entryName(header), directory, paths, message);
+      if (!relative) break;
+      const uint64_t size = directory ? 0 : (static_cast<uint64_t>(header.UnpSizeHigh) << 32) | header.UnpSize;
+      if (size > MaxJSInteger) {
+        *message = @"Una entrada del RAR tiene un tamaño inválido.";
         break;
       }
-      uint64_t size = (static_cast<uint64_t>(header.UnpSizeHigh) << 32) | header.UnpSize;
-      NSString *relative = [destination substringFromIndex:output.length + 1];
-      if (listing) {
-        if (!directory && size > MaxJSInteger) {
-          *message = @"Una entrada del RAR tiene un tamaño inválido.";
+      if (summary) {
+        if (encrypted && !directory && !state.password.length) {
+          state.passwordError = true;
           break;
         }
+        if (size > MaxJSInteger - summary->total) {
+          *message = @"El tamaño total del RAR no se puede representar.";
+          break;
+        }
+        summary->total += size;
+        summary->entries++;
+      } else if (listing) {
         [listing addObject:@{@"id": @(entries - 1), @"name": relative, @"directory": @(directory),
-                             @"size": @(directory ? 0 : size), @"encrypted": @(encrypted), @"solid": @(solid)}];
+                             @"size": @(size), @"encrypted": @(encrypted), @"solid": @(solid)}];
       }
-      if (listing || (selected >= 0 && selected != entries - 1)) {
+      if (indexOnly || (selected >= 0 && selected != entries - 1)) {
         int skipped = RARProcessFile(archive, RAR_SKIP, nullptr, nullptr);
         if (skipped == ERAR_SUCCESS) continue;
         state.passwordError = skipped == ERAR_BAD_PASSWORD || skipped == ERAR_MISSING_PASSWORD;
@@ -216,6 +242,12 @@ NSNumber *processRar(NSString *source, NSString *output, NSString *visible, NSIn
         break;
       }
       if (state.setEntryName) state.setEntryName(relative);
+      NSString *destination = output ? [output stringByAppendingPathComponent:relative] : nil;
+      if (!state.verifyOnly &&
+          ![[destination stringByResolvingSymlinksInPath] hasPrefix:[output stringByAppendingString:@"/"]]) {
+        *message = @"El destino del RAR sale de la carpeta de extracción.";
+        break;
+      }
       NSString *published = visible ? [visible stringByAppendingPathComponent:relative] : nil;
       if (published && ![[published stringByResolvingSymlinksInPath] isEqualToString:published]) {
         *message = @"La carpeta visible contiene una ruta no admitida.";
@@ -332,6 +364,7 @@ RCT_EXPORT_MODULE(Unarchive)
          visiblePath:(NSString *)visiblePath
         prefixBytes:(double)prefixBytes
          verifyOnly:(BOOL)verifyOnly
+          summarize:(BOOL)summarize
              resolve:(RCTPromiseResolveBlock)resolve
               reject:(RCTPromiseRejectBlock)reject {
   bool idle = false;
@@ -351,7 +384,6 @@ RCT_EXPORT_MODULE(Unarchive)
       BOOL directPreview = [archivePath isEqualToString:@"preview-session"];
       NSURL *selectedURL = directPreview ? self->_previewSource.fileURL : nil;
       NSString *source = [(directPreview ? selectedURL.path : archivePath) stringByResolvingSymlinksInPath];
-      unsigned maxEntries = (!outputPath && !verifyOnly) || entryIndex >= 0 ? MaxPreviewEntries : MaxEntries;
       NSString *message = @"No se pudo procesar el archivo RAR.";
       id value = nil;
       NSData *passwordBytes = [password dataUsingEncoding:NSUTF32LittleEndianStringEncoding];
@@ -366,13 +398,15 @@ RCT_EXPORT_MODULE(Unarchive)
           ![attributes[NSFileType] isEqualToString:NSFileTypeRegular] || !inputSize || inputSize > MaxJSInteger) {
         message = @"Se necesita una copia local válida del archivo RAR.";
       } else if (!outputPath) {
-        auto listing = verifyOnly ? nil : [NSMutableArray array];
+        auto listing = verifyOnly || summarize ? nil : [NSMutableArray array];
+        RarSummary summary;
         ExtractState state{&self->_cancelled, &self->_expired, &self->_progress, &self->_completed, MaxJSInteger, passwordBytes};
         state.verifyOnly = verifyOnly;
-        NSString *indexRoot = [cache stringByAppendingPathComponent:@"descompresor-index"];
-        NSNumber *processed = processRar(source, indexRoot, nil, static_cast<NSInteger>(entryIndex), listing, maxEntries, state, &message);
-        if (processed && listing) {
-          NSData *data = [NSJSONSerialization dataWithJSONObject:listing options:0 error:nullptr];
+        NSNumber *processed = processRar(source, nil, nil, static_cast<NSInteger>(entryIndex), listing,
+                                        summarize ? &summary : nullptr, state, &message);
+        if (processed && (listing || summarize)) {
+          id index = summarize ? @{@"entries": @(summary.entries), @"total": @(summary.total)} : (id)listing;
+          NSData *data = [NSJSONSerialization dataWithJSONObject:index options:0 error:nullptr];
           value = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
         } else if (processed) {
           value = processed;
@@ -395,7 +429,7 @@ RCT_EXPORT_MODULE(Unarchive)
         if (![[staging stringByDeletingLastPathComponent] isEqualToString:cache] || stageMatch.location == NSNotFound ||
             ![outputPath.lastPathComponent isEqualToString:@"resultado"] || !visibleValid ||
             !(maximumBytes >= 1 && maximumBytes <= MaxJSInteger && std::trunc(maximumBytes) == maximumBytes) ||
-            !(entryIndex >= -1 && entryIndex < maxEntries && std::trunc(entryIndex) == entryIndex) ||
+            !(entryIndex >= -1 && entryIndex < MaxEntries && std::trunc(entryIndex) == entryIndex) ||
             !(prefixBytes >= 0 && prefixBytes <= MaxTextPrefix && std::trunc(prefixBytes) == prefixBytes &&
               (prefixBytes == 0 || (entryIndex >= 0 && !visible))) ||
             mkdir(output.fileSystemRepresentation, 0700) != 0) {
@@ -404,7 +438,7 @@ RCT_EXPORT_MODULE(Unarchive)
           ExtractState state{&self->_cancelled, &self->_expired, &self->_progress, &self->_completed,
             static_cast<uint64_t>(maximumBytes), passwordBytes, ^(NSString *name) { self.currentEntryName = name; }};
           state.prefixBytes = static_cast<uint64_t>(prefixBytes);
-          value = processRar(source, output, visible, static_cast<NSInteger>(entryIndex), nil, maxEntries, state, &message);
+          value = processRar(source, output, visible, static_cast<NSInteger>(entryIndex), nil, nullptr, state, &message);
           passwordError = state.passwordError;
         }
       }
@@ -440,23 +474,29 @@ RCT_EXPORT_MODULE(Unarchive)
 - (void)inspect:(NSString *)archivePath password:(NSString *)password
         resolve:(RCTPromiseResolveBlock)resolve reject:(RCTPromiseRejectBlock)reject {
   [self runArchive:archivePath outputPath:nil maximumBytes:0 password:password entryIndex:-1
-       visiblePath:nil prefixBytes:0 verifyOnly:NO resolve:resolve reject:reject];
+       visiblePath:nil prefixBytes:0 verifyOnly:NO summarize:NO resolve:resolve reject:reject];
+}
+
+- (void)summarizeRar:(NSString *)archivePath password:(NSString *)password
+             resolve:(RCTPromiseResolveBlock)resolve reject:(RCTPromiseRejectBlock)reject {
+  [self runArchive:archivePath outputPath:nil maximumBytes:0 password:password entryIndex:-1
+       visiblePath:nil prefixBytes:0 verifyOnly:NO summarize:YES resolve:resolve reject:reject];
 }
 
 - (void)verifyRar:(NSString *)archivePath password:(NSString *)password
           resolve:(RCTPromiseResolveBlock)resolve reject:(RCTPromiseRejectBlock)reject {
   [self runArchive:archivePath outputPath:nil maximumBytes:0 password:password entryIndex:-1
-       visiblePath:nil prefixBytes:0 verifyOnly:YES resolve:resolve reject:reject];
+       visiblePath:nil prefixBytes:0 verifyOnly:YES summarize:NO resolve:resolve reject:reject];
 }
 
 - (void)verifyRarEntry:(NSString *)archivePath password:(NSString *)password entryIndex:(double)entryIndex
                resolve:(RCTPromiseResolveBlock)resolve reject:(RCTPromiseRejectBlock)reject {
-  if (!(entryIndex >= 0 && entryIndex < MaxPreviewEntries && std::trunc(entryIndex) == entryIndex)) {
+  if (!(entryIndex >= 0 && entryIndex < MaxEntries && std::trunc(entryIndex) == entryIndex)) {
     reject(@"RAR_ERROR", @"No se encontró la entrada cifrada del RAR.", nil);
     return;
   }
   [self runArchive:archivePath outputPath:nil maximumBytes:0 password:password entryIndex:entryIndex
-       visiblePath:nil prefixBytes:0 verifyOnly:YES resolve:resolve reject:reject];
+       visiblePath:nil prefixBytes:0 verifyOnly:YES summarize:NO resolve:resolve reject:reject];
 }
 
 - (void)privateVaultPath:(RCTPromiseResolveBlock)resolve reject:(RCTPromiseRejectBlock)reject {
@@ -507,7 +547,7 @@ RCT_EXPORT_MODULE(Unarchive)
       visiblePath:(NSString *)visiblePath prefixBytes:(double)prefixBytes
           resolve:(RCTPromiseResolveBlock)resolve reject:(RCTPromiseRejectBlock)reject {
   [self runArchive:archivePath outputPath:outputPath maximumBytes:maximumBytes password:password entryIndex:entryIndex
-       visiblePath:visiblePath prefixBytes:prefixBytes verifyOnly:NO resolve:resolve reject:reject];
+       visiblePath:visiblePath prefixBytes:prefixBytes verifyOnly:NO summarize:NO resolve:resolve reject:reject];
 }
 
 - (void)extractionProgress:(RCTPromiseResolveBlock)resolve reject:(RCTPromiseRejectBlock)reject {

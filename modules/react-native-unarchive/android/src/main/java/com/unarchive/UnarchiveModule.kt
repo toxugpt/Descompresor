@@ -38,8 +38,8 @@ class UnarchiveModule(private val context: ReactApplicationContext) : NativeUnar
     const val NAME = "Unarchive"
     private const val MAX_JS_INTEGER = 9_007_199_254_740_991L
     private const val MAX_DICTIONARY = 128L * 1024 * 1024
-    private const val MAX_ENTRIES = 4096
-    private const val MAX_PREVIEW_ENTRIES = 16384
+    private const val MAX_ENTRIES = 262_144
+    private const val MAX_INDEX_PATH_BYTES = 32 * 1024 * 1024
     private const val MAX_TEXT_PREFIX = 1024L * 1024
     private val stageName = Regex("descompresor-[0-9a-f-]{36}")
     private val visibleName = Regex("En curso [0-9a-f-]{36}")
@@ -192,29 +192,37 @@ class UnarchiveModule(private val context: ReactApplicationContext) : NativeUnar
     runArchive(archivePath, password, promise) { archive ->
       val result = JSONArray()
       val solid = runCatching { archive.getArchiveProperty(PropID.SOLID) as? Boolean }.getOrNull()
-      readEntries(archive, archivePath == PREVIEW_SESSION).forEach { entry ->
+      visitEntries(archive, checkDictionaries = false) { entry ->
         result.put(JSONObject().put("id", entry.index).put("name", entry.path)
           .put("directory", entry.directory).put("size", entry.size).put("encrypted", entry.encrypted).put("solid", solid))
       }
       result.toString()
     }
 
+  override fun summarizeRar(archivePath: String, password: String, promise: Promise) =
+    runArchive(archivePath, password, promise) { archive ->
+      checkArchiveIndex(archive)
+      var entries = 0
+      var total = 0L
+      visitEntries(archive, checkDictionaries = true) { entry ->
+        if (entry.encrypted && !entry.directory && password.isEmpty()) throw RarPasswordException(required = true)
+        require(entry.size <= MAX_JS_INTEGER - total) { "El tamaño total del RAR no se puede representar." }
+        total += entry.size
+        entries++
+      }
+      JSONObject().put("entries", entries).put("total", total).toString()
+    }
+
   override fun verifyRar(archivePath: String, password: String, promise: Promise) =
     runArchive(archivePath, password, promise) { archive ->
-      // A damaged header can yield zero items while opening still reports success.
-      val errors = (archive.getArchiveProperty(PropID.ERROR_FLAGS) as? Number)?.toLong() ?: 0L
-      require(errors == 0L) { "El índice del RAR está dañado o incompleto." }
-      extract(archive, readEntries(archive, false), null, null, MAX_JS_INTEGER, password, 0)
+      checkArchiveIndex(archive)
+      extract(archive, readEntries(archive), null, null, MAX_JS_INTEGER, password, 0)
     }
 
   override fun verifyRarEntry(archivePath: String, password: String, entryIndex: Double, promise: Promise) =
     runArchive(archivePath, password, promise) { archive ->
-      require(entryIndex >= 0 && entryIndex < MAX_PREVIEW_ENTRIES && entryIndex % 1.0 == 0.0) {
-        "No se encontró la entrada cifrada del RAR."
-      }
-      val entry = readEntries(archive, true).getOrNull(entryIndex.toInt())
-        ?.takeIf { !it.directory && it.encrypted }
-        ?: error("No se encontró la entrada cifrada del RAR.")
+      val entry = selectedEntry(archive, entryIndex)
+      require(entry.encrypted) { "No se encontró la entrada cifrada del RAR." }
       extract(archive, listOf(entry), null, null, MAX_JS_INTEGER, password, 0)
     }
 
@@ -249,30 +257,31 @@ class UnarchiveModule(private val context: ReactApplicationContext) : NativeUnar
       val staging = output.parentFile ?: error("Carpeta temporal inválida.")
       require(staging.parentFile == cache && stageName.matches(staging.name) &&
         output.name == "resultado" && maximumBytes in 1.0..MAX_JS_INTEGER.toDouble() &&
-        maximumBytes % 1.0 == 0.0 && entryIndex >= -1.0 && entryIndex < MAX_PREVIEW_ENTRIES && entryIndex % 1.0 == 0.0 &&
+        maximumBytes % 1.0 == 0.0 && entryIndex >= -1.0 && entryIndex < MAX_ENTRIES && entryIndex % 1.0 == 0.0 &&
         output.mkdir()) { "No se pudo reservar una carpeta temporal para el RAR." }
       val visible = if (visiblePath.isEmpty()) null else File(visiblePath).canonicalFile.also {
         val root = File(context.filesDir, "Extracciones").canonicalFile
         require(root.parentFile == context.filesDir.canonicalFile && it.isDirectory &&
           it.parentFile == root && visibleName.matches(it.name)) { "La carpeta visible no es válida." }
       }
-      val entries = readEntries(archive, preview)
-      val selected = if (entryIndex < 0) entries else listOf(
-        entries.getOrNull(entryIndex.toInt())?.takeUnless { it.directory }
-          ?: error("No se encontró el archivo en el RAR.")
-      )
+      val selected = if (preview) listOf(selectedEntry(archive, entryIndex)) else readEntries(archive)
       extract(archive, selected, output, visible, maximumBytes.toLong(), password, prefixBytes.toLong())
     }
 
   private data class PathRecord(val path: String, val directory: Boolean, val explicit: Boolean)
   private data class Entry(val index: Int, val path: String, val directory: Boolean, val size: Long, val encrypted: Boolean)
 
+  private class ArchivePaths {
+    val records = mutableMapOf<String, PathRecord>()
+    var keyBytes = 0
+  }
+
   private class RarPasswordException(required: Boolean) : Exception() {
     override val message = if (required) "El RAR necesita una contraseña." else "La contraseña del RAR es incorrecta."
     val code = if (required) "RAR_PASSWORD_REQUIRED" else "RAR_WRONG_PASSWORD"
   }
 
-  private fun validatePath(name: String, directory: Boolean, paths: MutableMap<String, PathRecord>, maxEntries: Int): String {
+  private fun validatePath(name: String, directory: Boolean, paths: ArchivePaths): String {
     val normalizedPath = name.replace('\\', '/')
     val path = if (directory) normalizedPath.removeSuffix("/") else normalizedPath
     val parts = path.split('/')
@@ -285,12 +294,17 @@ class UnarchiveModule(private val context: ReactApplicationContext) : NativeUnar
       val isDirectory = !explicit || directory
       val normalized = Normalizer.normalize(part, Normalizer.Form.NFC)
       key += "/" + normalized.uppercase(Locale.ROOT).lowercase(Locale.ROOT)
-      val old = paths[key]
+      val old = paths.records[key]
       require(old == null || (old.path == part && old.directory == isDirectory && !(old.explicit && explicit))) {
         "El RAR contiene rutas duplicadas o incompatibles."
       }
-      paths[key] = PathRecord(part, isDirectory, explicit || old?.explicit == true)
-      require(paths.size <= maxEntries * 2) { "El RAR crea demasiadas rutas." }
+      if (old == null) {
+        paths.keyBytes += key.length * Char.SIZE_BYTES
+        require(paths.records.size < MAX_ENTRIES * 2 && paths.keyBytes <= MAX_INDEX_PATH_BYTES) {
+          "Las rutas del RAR superan el espacio disponible para su índice."
+        }
+      }
+      if (old == null || explicit) paths.records[key] = PathRecord(part, isDirectory, explicit)
     }
     return path
   }
@@ -339,28 +353,49 @@ class UnarchiveModule(private val context: ReactApplicationContext) : NativeUnar
     }
   }
 
-  private fun readEntries(archive: IInArchive, preview: Boolean): List<Entry> {
+  private fun checkArchiveIndex(archive: IInArchive) {
+    // A damaged header can yield zero items while opening still reports success.
+    val errors = (archive.getArchiveProperty(PropID.ERROR_FLAGS) as? Number)?.toLong() ?: 0L
+    require(errors == 0L) { "El índice del RAR está dañado o incompleto." }
+  }
+
+  private fun visitEntries(archive: IInArchive, checkDictionaries: Boolean, visit: (Entry) -> Unit) {
     val count = archive.numberOfItems
-    val maxEntries = if (preview) MAX_PREVIEW_ENTRIES else MAX_ENTRIES
-    require(count in 0..maxEntries) { "El RAR contiene demasiadas entradas." }
-    val paths = mutableMapOf<String, PathRecord>()
-    return (0 until count).map { index ->
+    require(count in 0..MAX_ENTRIES) { "El RAR supera el máximo de 262.144 entradas admitidas." }
+    val paths = ArchivePaths()
+    for (index in 0 until count) {
       ensureActive()
-      val directory = archive.getProperty(index, PropID.IS_FOLDER) == true
-      val name = archive.getProperty(index, PropID.PATH) as? String ?: error("El RAR contiene una entrada sin nombre.")
-      val dictionary = (archive.getProperty(index, PropID.DICTIONARY_SIZE) as? Number)?.toLong()
-      if (!preview) checkDictionary(dictionary)
-      val type = ((archive.getProperty(index, PropID.POSIX_ATTRIB) as? Number)?.toInt() ?: 0) and 0xF000
-      require((type == 0 || type == if (directory) 0x4000 else 0x8000) &&
-        listOf(PropID.SYM_LINK, PropID.HARD_LINK, PropID.COPY_LINK).none {
-          (archive.getProperty(index, it) as? String)?.isNotEmpty() == true
-        }) { "El RAR contiene enlaces o archivos especiales." }
-      val encrypted = archive.getProperty(index, PropID.ENCRYPTED) == true
-      val size = if (directory) 0 else (archive.getProperty(index, PropID.SIZE) as? Number)?.toLong()
-        ?: error("El RAR contiene una entrada sin tamaño.")
-      require(size in 0..MAX_JS_INTEGER) { "Una entrada del RAR tiene un tamaño inválido." }
-      Entry(index, validatePath(name, directory, paths, maxEntries), directory, size, encrypted)
+      if (checkDictionaries) checkDictionary((archive.getProperty(index, PropID.DICTIONARY_SIZE) as? Number)?.toLong())
+      visit(readEntry(archive, index, paths))
     }
+  }
+
+  private fun readEntries(archive: IInArchive): List<Entry> = buildList {
+    visitEntries(archive, checkDictionaries = true) { add(it) }
+  }
+
+  private fun selectedEntry(archive: IInArchive, index: Double): Entry {
+    require(index >= 0 && index < minOf(archive.numberOfItems, MAX_ENTRIES) && index % 1.0 == 0.0) {
+      "No se encontró el archivo en el RAR."
+    }
+    return readEntry(archive, index.toInt(), ArchivePaths()).also {
+      require(!it.directory) { "No se encontró el archivo en el RAR." }
+    }
+  }
+
+  private fun readEntry(archive: IInArchive, index: Int, paths: ArchivePaths): Entry {
+    val directory = archive.getProperty(index, PropID.IS_FOLDER) == true
+    val name = archive.getProperty(index, PropID.PATH) as? String ?: error("El RAR contiene una entrada sin nombre.")
+    val type = ((archive.getProperty(index, PropID.POSIX_ATTRIB) as? Number)?.toInt() ?: 0) and 0xF000
+    require((type == 0 || type == if (directory) 0x4000 else 0x8000) &&
+      listOf(PropID.SYM_LINK, PropID.HARD_LINK, PropID.COPY_LINK).none {
+        (archive.getProperty(index, it) as? String)?.isNotEmpty() == true
+      }) { "El RAR contiene enlaces o archivos especiales." }
+    val encrypted = archive.getProperty(index, PropID.ENCRYPTED) == true
+    val size = if (directory) 0 else (archive.getProperty(index, PropID.SIZE) as? Number)?.toLong()
+      ?: error("El RAR contiene una entrada sin tamaño.")
+    require(size in 0..MAX_JS_INTEGER) { "Una entrada del RAR tiene un tamaño inválido." }
+    return Entry(index, validatePath(name, directory, paths), directory, size, encrypted)
   }
 
   private fun checkDictionary(dictionary: Long?) {

@@ -374,12 +374,7 @@ async function extractOpenArchive(asset, format, signal, onProgress, password, o
   let entries = 0;
   if (format === 'rar') {
     if (!native) throw new Error('Para extraer RAR instala una compilación nativa de ZipCat.');
-    const index = JSON.parse(await cancelNativeWithSignal(native, signal, () => native.inspect(path, password)));
-    if (!password && index.some((entry) => entry.encrypted)) {
-      throw Object.assign(new Error('El RAR necesita una contraseña.'), { code: 'RAR_PASSWORD_REQUIRED' });
-    }
-    total = index.reduce((sum, entry) => sum + entry.size, 0);
-    entries = index.length;
+    ({ total, entries } = JSON.parse(await cancelNativeWithSignal(native, signal, () => native.summarizeRar(path, password))));
   }
   signal.throwIfAborted();
   const { directory, id } = createWorkspace();
