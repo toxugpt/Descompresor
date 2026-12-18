@@ -6,6 +6,8 @@ export const readPreviewSource = (offset: number, length: number) => Unarchive.r
 export const closePreviewSource = () => Unarchive.closePreviewSource();
 export const inspect = (archivePath: string, password: string) => Unarchive.inspect(archivePath, password);
 export const verifyRar = (archivePath: string, password: string) => Unarchive.verifyRar(archivePath, password);
+export const verifyRarEntry = (archivePath: string, password: string, entryIndex: number) =>
+  Unarchive.verifyRarEntry(archivePath, password, entryIndex);
 export const privateVaultPath = () => Unarchive.privateVaultPath();
 export const protectVaultContents = (path: string) => Unarchive.protectVaultContents(path);
 export const unarchive = (

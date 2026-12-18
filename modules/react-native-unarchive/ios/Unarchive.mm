@@ -153,6 +153,7 @@ NSNumber *processRar(NSString *source, NSString *output, NSString *visible, NSIn
     return nil;
   }
 
+  const BOOL solid = (options.Flags & ROADF_SOLID) != 0;
   NSFileManager *manager = NSFileManager.defaultManager;
   auto paths = [NSMutableDictionary<NSString *, NSArray *> dictionary];
   unsigned entries = 0;
@@ -197,13 +198,17 @@ NSNumber *processRar(NSString *source, NSString *output, NSString *visible, NSIn
           break;
         }
         [listing addObject:@{@"id": @(entries - 1), @"name": relative, @"directory": @(directory),
-                             @"size": @(directory ? 0 : size), @"encrypted": @(encrypted)}];
+                             @"size": @(directory ? 0 : size), @"encrypted": @(encrypted), @"solid": @(solid)}];
       }
       if (listing || (selected >= 0 && selected != entries - 1)) {
         int skipped = RARProcessFile(archive, RAR_SKIP, nullptr, nullptr);
         if (skipped == ERAR_SUCCESS) continue;
         state.passwordError = skipped == ERAR_BAD_PASSWORD || skipped == ERAR_MISSING_PASSWORD;
         *message = @"No se pudo leer el índice del RAR.";
+        break;
+      }
+      if (state.verifyOnly && selected >= 0 && (directory || !encrypted)) {
+        *message = @"No se encontró la entrada cifrada del RAR.";
         break;
       }
       if (encrypted && !state.password.length) {
@@ -365,7 +370,7 @@ RCT_EXPORT_MODULE(Unarchive)
         ExtractState state{&self->_cancelled, &self->_expired, &self->_progress, &self->_completed, MaxJSInteger, passwordBytes};
         state.verifyOnly = verifyOnly;
         NSString *indexRoot = [cache stringByAppendingPathComponent:@"descompresor-index"];
-        NSNumber *processed = processRar(source, indexRoot, nil, -1, listing, maxEntries, state, &message);
+        NSNumber *processed = processRar(source, indexRoot, nil, static_cast<NSInteger>(entryIndex), listing, maxEntries, state, &message);
         if (processed && listing) {
           NSData *data = [NSJSONSerialization dataWithJSONObject:listing options:0 error:nullptr];
           value = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
@@ -441,6 +446,16 @@ RCT_EXPORT_MODULE(Unarchive)
 - (void)verifyRar:(NSString *)archivePath password:(NSString *)password
           resolve:(RCTPromiseResolveBlock)resolve reject:(RCTPromiseRejectBlock)reject {
   [self runArchive:archivePath outputPath:nil maximumBytes:0 password:password entryIndex:-1
+       visiblePath:nil prefixBytes:0 verifyOnly:YES resolve:resolve reject:reject];
+}
+
+- (void)verifyRarEntry:(NSString *)archivePath password:(NSString *)password entryIndex:(double)entryIndex
+               resolve:(RCTPromiseResolveBlock)resolve reject:(RCTPromiseRejectBlock)reject {
+  if (!(entryIndex >= 0 && entryIndex < MaxPreviewEntries && std::trunc(entryIndex) == entryIndex)) {
+    reject(@"RAR_ERROR", @"No se encontró la entrada cifrada del RAR.", nil);
+    return;
+  }
+  [self runArchive:archivePath outputPath:nil maximumBytes:0 password:password entryIndex:entryIndex
        visiblePath:nil prefixBytes:0 verifyOnly:YES resolve:resolve reject:reject];
 }
 

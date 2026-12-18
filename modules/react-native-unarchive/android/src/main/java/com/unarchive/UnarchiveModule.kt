@@ -191,9 +191,10 @@ class UnarchiveModule(private val context: ReactApplicationContext) : NativeUnar
   override fun inspect(archivePath: String, password: String, promise: Promise) =
     runArchive(archivePath, password, promise) { archive ->
       val result = JSONArray()
+      val solid = runCatching { archive.getArchiveProperty(PropID.SOLID) as? Boolean }.getOrNull()
       readEntries(archive, archivePath == PREVIEW_SESSION).forEach { entry ->
         result.put(JSONObject().put("id", entry.index).put("name", entry.path)
-          .put("directory", entry.directory).put("size", entry.size).put("encrypted", entry.encrypted))
+          .put("directory", entry.directory).put("size", entry.size).put("encrypted", entry.encrypted).put("solid", solid))
       }
       result.toString()
     }
@@ -204,6 +205,17 @@ class UnarchiveModule(private val context: ReactApplicationContext) : NativeUnar
       val errors = (archive.getArchiveProperty(PropID.ERROR_FLAGS) as? Number)?.toLong() ?: 0L
       require(errors == 0L) { "El índice del RAR está dañado o incompleto." }
       extract(archive, readEntries(archive, false), null, null, MAX_JS_INTEGER, password, 0)
+    }
+
+  override fun verifyRarEntry(archivePath: String, password: String, entryIndex: Double, promise: Promise) =
+    runArchive(archivePath, password, promise) { archive ->
+      require(entryIndex >= 0 && entryIndex < MAX_PREVIEW_ENTRIES && entryIndex % 1.0 == 0.0) {
+        "No se encontró la entrada cifrada del RAR."
+      }
+      val entry = readEntries(archive, true).getOrNull(entryIndex.toInt())
+        ?.takeIf { !it.directory && it.encrypted }
+        ?: error("No se encontró la entrada cifrada del RAR.")
+      extract(archive, listOf(entry), null, null, MAX_JS_INTEGER, password, 0)
     }
 
   override fun privateVaultPath(promise: Promise) {

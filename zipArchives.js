@@ -63,7 +63,7 @@ export async function writeZip(entries, output, signal, onProgress, { level = 6,
   await writer.close();
 }
 
-/** @typedef {{id: number, name: string, directory: boolean, size: number, encrypted: boolean}} ArchiveEntry */
+/** @typedef {{id: number, name: string, directory: boolean, size: number, encrypted: boolean, solid?: boolean}} ArchiveEntry */
 /** @typedef {{written: number, total: number, completed: number, entries: number, name?: string}} ArchiveProgress */
 
 export { SplitDataWriter };

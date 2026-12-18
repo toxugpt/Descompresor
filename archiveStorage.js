@@ -3,6 +3,7 @@ import { Directory, File, FileMode, Paths } from 'expo-file-system';
 import utils from './extractionUtils.js';
 import { SplitDataWriter, extractZip, inspectZip, previewZipEntry, recoverZip, verifyZip, writeZip } from './zipArchives.js';
 import { directArchiveReader } from './previewSource.js';
+import { readRarPreviewIndex } from './rarPreview.js';
 
 const {
   CHUNK_BYTES, MAX_ENTRIES, checkSize, getOutputLimit, getSafeFileName, getSafeFolderName,
@@ -252,6 +253,28 @@ export async function inspectSelectedArchive(asset, format, signal, password = '
       return JSON.parse(result);
     }
     return await inspectZip(reader, signal);
+  } finally {
+    close();
+  }
+}
+
+/**
+ * @param {ArchiveSource} asset
+ * @param {'zip' | 'rar'} format
+ * @param {AbortSignal} signal
+ * @param {string} password
+ * @returns {Promise<ArchiveEntry[]>}
+ */
+export async function inspectArchiveForPreview(asset, format, signal, password) {
+  if (format !== 'rar') return inspectSelectedArchive(asset, format, signal, password);
+  const { path, native, close } = await openArchive(asset, signal);
+  try {
+    if (!native) throw new Error('Para abrir RAR instala una compilación nativa de ZipCat.');
+    return await readRarPreviewIndex(
+      async (candidate) => JSON.parse(await cancelNativeWithSignal(native, signal, () => native.inspect(path, candidate))),
+      (entryId, candidate) => cancelNativeWithSignal(native, signal, () => native.verifyRarEntry(path, candidate, entryId)),
+      password,
+    );
   } finally {
     close();
   }
