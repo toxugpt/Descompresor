@@ -1,10 +1,12 @@
+import Ionicons from '@expo/vector-icons/Ionicons';
 import { StatusBar } from 'expo-status-bar';
 import * as DocumentPicker from 'expo-document-picker';
 import * as Sharing from 'expo-sharing';
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { fetch as expoFetch } from 'expo/fetch';
 import * as LocalAuthentication from 'expo-local-authentication';
-import { SafeAreaProvider, SafeAreaView } from 'react-native-safe-area-context';
+import { SafeAreaView } from 'react-native-safe-area-context';
+import { useLocalSearchParams, useRouter } from 'expo-router';
 import {
   ActivityIndicator,
   AppState,
@@ -22,43 +24,47 @@ import {
   compressSelectedFiles,
   extractSelectedArchive,
   getPrivateVault,
+  listPublicResults,
   recoverSelectedZip,
   verifySelectedArchive,
   prepareExtractionForSharing,
   removePickerCopies,
 } from './archiveStorage';
 import extractionUtils from './extractionUtils';
-import ArchivePreview from './ArchivePreview';
+import ArchivePreview, { fileSize } from './ArchivePreview';
 import { pickArchiveForPreview } from './previewSource';
-import { CompressionOptions, ToolButton, VaultFiles, WebDavOptions, WifiOptions } from './ArchiveTools';
+import { CompressionOptions, ToolButton, ToolField, VaultFiles, WebDavOptions, WifiOptions } from './ArchiveTools';
 import { passwordChallenge } from './zipArchives';
 import { webDavArchive } from './rangeArchive';
 import { orderZipVolumes } from './zipVolumes';
+import { type, useAppTheme } from './Appearance';
+import { CatIllustration, FileRow, ScreenHeader, TABS, WorkspaceFooter, WorkspaceTiles } from './ZipCatUI';
 
 const { getArchiveExtension } = extractionUtils;
 
-const MODES = {
+const MODES = /** @type {const} */ ({
   compress: {
-    label: 'COMPRIMIR',
-    title: 'Crear archivo ZIP',
-    description:
-      'Selecciona uno o varios archivos y crea un archivo ZIP en tu dispositivo.',
-    action: 'Seleccionar archivos',
+    label: 'Comprimir',
+    icon: 'file-tray-full-outline',
+    title: 'Crear un ZIP',
+    description: 'Agrupa uno o más archivos en un comprimido.',
+    action: 'Comprimir',
   },
   extract: {
-    label: 'DESCOMPRIMIR',
-    title: 'Extraer archivos',
-    description:
-      'Selecciona un archivo ZIP, CBZ, RAR o CBR y extrae su contenido.',
-    action: 'Seleccionar archivo',
+    label: 'Descomprimir',
+    icon: 'folder-open-outline',
+    title: 'Archivo de origen',
+    description: 'Abre un ZIP, CBZ, RAR o CBR y guarda su contenido.',
+    action: 'Descomprimir',
   },
   preview: {
-    label: 'VISTA PREVIA',
+    label: 'Vista previa',
+    icon: 'eye-outline',
     title: 'Ver contenido',
-    description: 'Abre fotos, vídeos o texto de un comprimido y consulta su lista de archivos.',
+    description: 'Explora el índice y abre fotos, vídeos o texto de un comprimido.',
     action: 'Abrir comprimido',
   },
-};
+});
 
 /** @param {any} error */
 function getErrorMessage(error) {
@@ -70,16 +76,25 @@ function getErrorMessage(error) {
 }
 
 const TOOLS = /** @type {const} */ ([
-  { key: 'vault', label: 'Bóveda privada', description: 'Guarda y abre archivos extraídos dentro de la app con Face ID o Touch ID.' },
-  { key: 'wifi', label: 'Transferencia Wi-Fi', description: 'Recibe archivos del ordenador y envía el archivo que elijas.' },
-  { key: 'cloud', label: 'WebDAV', description: 'Abre un ZIP o CBZ mediante lecturas por rangos del servidor.' },
-  { key: 'verify', label: 'Verificar ZIP o RAR', description: 'Comprueba los datos de las entradas antes de extraer el archivo.' },
-  { key: 'recover', label: 'Recuperar ZIP', description: 'Recupera entradas verificadas si el índice del ZIP sigue siendo legible.' },
+  { key: 'vault', icon: 'lock-closed-outline', label: 'Bóveda privada', headline: 'Protege tus archivos importantes', description: 'Guarda y abre archivos extraídos dentro de la app con Face ID o Touch ID.' },
+  { key: 'wifi', icon: 'wifi-outline', label: 'Transferencia Wi-Fi', headline: 'Envía y recibe sin cables', description: 'Recibe archivos del ordenador y envía el archivo que elijas.' },
+  { key: 'cloud', icon: 'cloud-outline', label: 'WebDAV', headline: 'Conecta un servidor', description: 'Abre un ZIP o CBZ mediante lecturas por rangos del servidor.' },
+  { key: 'verify', icon: 'shield-checkmark-outline', label: 'Verificar ZIP o RAR', headline: 'Comprueba la integridad', description: 'Comprueba los datos de las entradas antes de extraer el archivo.' },
+  { key: 'recover', icon: 'refresh-outline', label: 'Recuperar ZIP', headline: 'Recupera un archivo dañado', description: 'Recupera entradas verificadas si el índice del ZIP sigue siendo legible.' },
 ]);
 
 /** @typedef {typeof TOOLS[number]['key']} Tool */
 /** @typedef {import('./previewSource').PreviewSource} PreviewSource */
 /** @typedef {import('expo-file-system').Directory} Directory */
+
+const MODE_KEYS = /** @type {Array<keyof typeof MODES>} */ (Object.keys(MODES));
+const HOME_TILES = [
+  ...MODE_KEYS.map((key) => ({ key, title: MODES[key].label, icon: MODES[key].icon })),
+  ...TOOLS.map(({ key, label: title, icon }) => ({ key, title, icon })),
+];
+
+/** @typedef {keyof typeof MODES | Tool | import('./ZipCatUI').Tab} Screen */
+/** @typedef {import('expo-document-picker').DocumentPickerAsset} PickerAsset */
 
 const INITIAL_STATUS = {
   type: 'idle',
@@ -87,9 +102,46 @@ const INITIAL_STATUS = {
   detail: 'Elige una opción para trabajar con tus archivos.',
 };
 
+/** @param {boolean} split @param {AbortSignal} signal */
+async function selectArchiveSource(split, signal) {
+  if (!split) return pickArchiveForPreview(signal);
+  const picked = await DocumentPicker.getDocumentAsync({
+    type: '*/*', multiple: true, copyToCacheDirectory: true,
+  });
+  if (picked.canceled) return null;
+  try {
+    signal.throwIfAborted();
+    const volumes = orderZipVolumes(picked.assets);
+    return { ...volumes.at(-1), parts: volumes.map(({ uri }) => uri), async release() { removePickerCopies(picked.assets); } };
+  } catch (error) {
+    removePickerCopies(picked.assets);
+    throw error;
+  }
+}
+
 export default function App() {
-  const [mode, setMode] = useState(/** @type {'compress'|'extract'|'preview'} */ ('compress'));
-  const [tool, setTool] = useState(/** @type {Tool | null} */ (null));
+  const { colors, name, preference, change } = useAppTheme();
+  const styles = useMemo(() => createStyles(colors), [colors]);
+  const router = useRouter();
+  const params = useLocalSearchParams();
+  const scroll = useRef(/** @type {import('react').ComponentRef<typeof ScrollView> | null} */ (null));
+  const mode = MODE_KEYS.find((key) => key === params.screen);
+  const activeTool = TOOLS.find(({ key }) => key === params.screen);
+  const tool = activeTool?.key ?? null;
+  const tab = TABS.find(({ id }) => id === params.screen)?.id;
+  const screen = mode ?? tool ?? tab ?? 'home';
+  const workScreen = !!(mode || tool);
+  const stagedScreen = mode === 'extract' || tool === 'verify' || tool === 'recover';
+  const currentMode = mode ? MODES[mode] : null;
+  const title = activeTool?.label ?? currentMode?.label ?? TABS.find(({ id }) => id === screen)?.title;
+  const [compressionExpanded, setCompressionExpanded] = useState(false);
+  const [compressionAssets, setCompressionAssets] = useState(/** @type {PickerAsset[]} */ ([]));
+  const storedSelection = useRef(/** @type {PickerAsset[]} */ ([]));
+  const [archiveName, setArchiveName] = useState('');
+  const [selectedArchive, setSelectedArchive] = useState(/** @type {PreviewSource | null} */ (null));
+  const storedSource = useRef(/** @type {PreviewSource | null} */ (null));
+  const closingSource = useRef(Promise.resolve());
+  const [activity, setActivity] = useState(/** @type {{title: string, detail: string, type: string, date: number}[]} */ ([]));
   const [level, setLevel] = useState(6);
   const [partSize, setPartSize] = useState(0);
   const [compressionPassword, setCompressionPassword] = useState('');
@@ -112,8 +164,25 @@ export default function App() {
     /** @type {{asset: import('./previewSource').PreviewSource, format: 'zip'|'rar'}|null} */ (null)
   );
   const [extractionLocation, setExtractionLocation] = useState('');
-  const currentMode = MODES[mode];
-  const activeTool = TOOLS.find(({ key }) => tool === key);
+  const localFiles = screen === 'home' || screen === 'files' ? listPublicResults() : [];
+
+  useEffect(() => {
+    scroll.current?.scrollTo({ y: 0, animated: false });
+  }, [screen]);
+
+  useEffect(() => () => {
+    removePickerCopies(storedSelection.current);
+    void storedSource.current?.release().catch(() => undefined);
+  }, []);
+
+  useEffect(() => {
+    if (!['success', 'error'].includes(status.type)) return;
+    const date = Date.now();
+    const detail = tool === 'vault' ? '' : status.detail;
+    setActivity((events) => [
+      { title: status.title, type: status.type, detail, date }, ...events,
+    ].slice(0, 20));
+  }, [status, tool]);
 
   /** @param {string|null} password */
   const closePasswordPrompt = useCallback((password) => {
@@ -148,21 +217,72 @@ export default function App() {
     setExtractionLocation('');
   }
 
-  /** @param {Tool} key */
-  function changeTool(key) {
-    if (operation.current) return;
+  /** @param {Screen} next */
+  function navigate(next) {
+    if (operation.current || next === screen) return;
     if (tool === 'vault') lockVault();
-    setTool(tool === key ? null : key);
+    if (storedSource.current) void clearArchiveSource();
+    if (mode === 'compress') {
+      removePickerCopies(storedSelection.current);
+      storedSelection.current = [];
+      setCompressionAssets([]);
+      setCompressionPassword('');
+    }
     resetResult();
+    router.setParams({ screen: next });
   }
 
-  /** @param {'compress'|'extract'|'preview'} nextMode */
-  function changeMode(nextMode) {
+  function clearArchiveSource() {
+    const source = storedSource.current;
+    storedSource.current = null;
+    setSelectedArchive(null);
+    if (source) closingSource.current = source.release().catch(() => undefined);
+    return closingSource.current;
+  }
+
+  /** @param {boolean} [split] */
+  async function chooseArchive(split = false) {
     if (operation.current) return;
-    if (tool === 'vault') lockVault();
-    setTool(null);
-    setMode(nextMode);
+    const controller = new AbortController();
+    operation.current = controller;
+    setBusy(true);
     resetResult();
+    try {
+      await clearArchiveSource();
+      const source = await selectArchiveSource(split, controller.signal);
+      if (source && !['zip', 'cbz', 'rar', 'cbr'].includes(getArchiveExtension(source.name))) {
+        await source.release();
+        throw new Error('Selecciona un archivo ZIP, CBZ, RAR o CBR.');
+      }
+      storedSource.current = source;
+      setSelectedArchive(source);
+    } catch (error) {
+      setStatus({ type: 'error', title: 'No se pudo seleccionar el comprimido', detail: getErrorMessage(error) });
+    } finally {
+      operation.current = null;
+      setBusy(false);
+    }
+  }
+
+  async function selectCompressionFiles() {
+    if (operation.current) return;
+    operation.current = new AbortController();
+    setBusy(true);
+    resetResult();
+    try {
+      const picked = await DocumentPicker.getDocumentAsync({
+        type: '*/*', multiple: true, copyToCacheDirectory: true,
+      });
+      if (!picked.canceled) {
+        storedSelection.current = [...storedSelection.current, ...picked.assets];
+        setCompressionAssets(storedSelection.current);
+      }
+    } catch (error) {
+      setStatus({ type: 'error', title: 'No se pudieron seleccionar los archivos', detail: getErrorMessage(error) });
+    } finally {
+      operation.current = null;
+      setBusy(false);
+    }
   }
 
   function cancelOperation() {
@@ -255,28 +375,21 @@ export default function App() {
     setBusy(true);
     resetResult();
 
-    const compressing = !tool && mode === 'compress';
+    const compressing = mode === 'compress';
     const previewing = remote ? remotePreview : !tool && mode === 'preview';
     setStatus({ type: 'working', title: remote ? 'Abriendo archivo remoto' : 'Selecciona el contenido',
-      detail: activeTool?.description ?? currentMode.description });
-    let assets = /** @type {import('expo-document-picker').DocumentPickerAsset[]} */ ([]);
+      detail: activeTool?.description ?? currentMode?.description ?? 'Leyendo el comprimido.' });
+    const assets = compressing ? storedSelection.current : [];
     /** @type {PreviewSource|null} */
-    let pending = remote ?? null;
+    let pending = remote ?? storedSource.current;
+    if (storedSource.current) {
+      storedSource.current = null;
+      setSelectedArchive(null);
+    }
     try {
-      if (compressing || split) {
-        const picked = await DocumentPicker.getDocumentAsync({
-          type: '*/*', multiple: true, copyToCacheDirectory: true,
-        });
-        if (!picked.canceled) {
-          assets = picked.assets;
-          if (split) {
-            const volumes = orderZipVolumes(assets);
-            pending = { ...volumes.at(-1), parts: volumes.map(({ uri }) => uri), async release() { removePickerCopies(picked.assets); } };
-            assets = [];
-          }
-        }
-      } else if (!pending) {
-        pending = await pickArchiveForPreview(controller.signal);
+      if (!compressing && !pending) {
+        await closingSource.current;
+        pending = await selectArchiveSource(split, controller.signal);
       }
       controller.signal.throwIfAborted();
       if (!assets.length && !pending) {
@@ -287,15 +400,19 @@ export default function App() {
       if (compressing) {
         setStatus({ type: 'working', title: 'Comprimiendo archivos', detail: 'Creando el archivo ZIP.' });
         const files = await compressSelectedFiles(assets, controller.signal,
-          (done, total) => setProgress(Math.floor(done / total * 99)), { level, password: compressionPassword, partSize });
+          (done, total) => setProgress(Math.floor(done / total * 99)), { level, password: compressionPassword, partSize, archiveName });
         setCompressionPassword('');
+        setArchiveName('');
+        removePickerCopies(assets);
+        storedSelection.current = [];
+        setCompressionAssets([]);
         setOutput(files.length > 1 ? { parts: files } : { uri: files[0].uri });
         setStatus({
           type: 'success',
           title: files.length > 1 ? 'ZIP dividido creado' : 'Archivo ZIP creado',
           detail: files.length > 1 ? `${files.length} partes guardadas en Extracciones. Selecciona cada parte para compartirla.`
             : Platform.OS === 'ios'
-              ? `Disponible en Archivos > En mi iPhone > Descompresor como ${files[0].name}.`
+              ? `Disponible en Archivos > En mi iPhone > ZipCat como ${files[0].name}.`
               : 'Abre «Compartir resultado» para guardar o enviar el ZIP.',
         });
       } else {
@@ -350,7 +467,7 @@ ${progress.name}` : '') });
             type: 'success',
             title: privateDirectory ? 'Archivos guardados en la bóveda' : 'Archivo extraído',
             detail: `${count} ${count === 1 ? 'archivo extraído' : 'archivos extraídos'}.` +
-              (privateDirectory ? '' : ` Disponible en Archivos > Descompresor > ${directory.name}.`),
+              (privateDirectory ? '' : ` Disponible en Archivos > ZipCat > ${directory.name}.`),
           });
         }
       }
@@ -366,7 +483,6 @@ ${progress.name}` : '') });
     } finally {
       vaultWriting.current = false;
       if (pending) await pending.release().catch(() => undefined);
-      removePickerCopies(assets);
       setExtractionLocation('');
       operation.current = null;
       setBusy(false);
@@ -385,28 +501,30 @@ ${progress.name}` : '') });
     }
   }
 
-  /** @param {string} [part] */
-  async function shareOutput(part) {
-    if (!output || operation.current) return;
+  /** @param {string} [part] @param {{uri?: string, directory?: Directory}} [source] */
+  async function shareOutput(part, source = output) {
+    if (!source || operation.current) return;
     const controller = new AbortController();
     operation.current = controller;
     setBusy(true);
     try {
       if (!(await Sharing.isAvailableAsync())) throw new Error('Compartir no está disponible en este dispositivo.');
-      if (output.directory) {
+      if (source.directory) {
         setCanCancel(true);
         setProgress(null);
         setStatus({ type: 'working', title: 'Preparando el ZIP', detail: 'Empaquetando la carpeta extraída.' });
       }
-      const uri = output.directory
-        ? await prepareExtractionForSharing(output.directory, controller.signal)
-        : part ?? output.uri;
+      const uri = source.directory
+        ? await prepareExtractionForSharing(source.directory, controller.signal)
+        : part ?? source.uri;
       if (controller.signal.aborted) {
         setStatus({ type: 'idle', title: 'Exportación cancelada', detail: 'Puedes volver a compartir el resultado.' });
         return;
       }
       setCanCancel(false);
-      await Sharing.shareAsync(uri, { mimeType: part ? 'application/octet-stream' : 'application/zip' });
+      await Sharing.shareAsync(uri, {
+        mimeType: part || (!source.directory && !/\.zip$/i.test(uri)) ? 'application/octet-stream' : 'application/zip',
+      });
       setProgress(100);
       setStatus({ type: 'success', title: 'Resultado disponible', detail: 'Puedes volver a compartirlo en cualquier momento.' });
     } catch (error) {
@@ -422,417 +540,273 @@ ${progress.name}` : '') });
   }
 
   return (
-    <SafeAreaProvider>
-      <SafeAreaView style={styles.safeArea}>
-        <StatusBar style="dark" />
-        {preview && <ArchivePreview asset={preview.asset} format={preview.format} onClose={() => setPreview(null)} />}
-        {passwordPrompt !== null && (
-          <Modal
-            visible
-            transparent
-            animationType="none"
-            onRequestClose={() => closePasswordPrompt(null)}
-          >
-            <KeyboardAvoidingView
-              behavior={Platform.OS === 'ios' ? 'padding' : undefined}
-              style={styles.passwordBackdrop}
-            >
-              <View style={[styles.statusCard, styles.passwordCard]} accessibilityViewIsModal>
-                <Text accessibilityRole="header" style={styles.statusTitle}>Contraseña del comprimido</Text>
-                <Text style={styles.statusDetail} accessibilityLiveRegion="polite">{passwordPrompt}</Text>
-                <TextInput
-                  accessibilityLabel="Contraseña del comprimido"
-                  autoFocus
-                  secureTextEntry
-                  autoComplete="off"
-                  autoCapitalize="none"
-                  autoCorrect={false}
-                  textContentType="none"
-                  maxLength={127}
-                  returnKeyType="go"
-                  value={passwordInput}
-                  onChangeText={setPasswordInput}
-                  onSubmitEditing={() => passwordInput && closePasswordPrompt(passwordInput)}
-                  style={styles.passwordInput}
-                />
-                <Pressable
-                  accessibilityRole="button"
-                  disabled={!passwordInput}
-                  onPress={() => closePasswordPrompt(passwordInput)}
-                  style={[styles.shareButton, !passwordInput && styles.buttonDisabled]}
-                >
-                  <Text style={styles.shareButtonText}>Continuar</Text>
-                </Pressable>
-                <Pressable
-                  accessibilityRole="button"
-                  onPress={() => closePasswordPrompt(null)}
-                  style={styles.passwordCancel}
-                >
-                  <Text style={[styles.primaryButtonText, styles.passwordCancelText]}>Cancelar</Text>
-                </Pressable>
+    <SafeAreaView style={styles.safeArea}>
+      <StatusBar style={name === 'dark' ? 'light' : 'dark'} />
+      {preview && <ArchivePreview asset={preview.asset} format={preview.format} onClose={() => setPreview(null)} />}
+      {passwordPrompt !== null && (
+        <Modal visible transparent animationType="none" onRequestClose={() => closePasswordPrompt(null)}>
+          <KeyboardAvoidingView behavior={Platform.OS === 'ios' ? 'padding' : undefined} style={styles.passwordBackdrop}>
+            <View style={[styles.statusCard, styles.passwordCard]} accessibilityViewIsModal>
+              <View style={styles.actionIcon} aria-hidden>
+                <Ionicons name="lock-closed-outline" size={21} color={colors.ink} />
               </View>
-            </KeyboardAvoidingView>
-          </Modal>
-        )}
-        <ScrollView
-          contentContainerStyle={styles.content}
-          keyboardShouldPersistTaps="handled"
-        >
-        <View style={styles.header}>
-          <Text style={styles.kicker}>ARCHIVOS EN TU DISPOSITIVO</Text>
-          <Text style={styles.title}>DESCOMPRESOR</Text>
-          <Text style={styles.subtitle}>
-            Comprime y extrae archivos de forma sencilla.
-          </Text>
-        </View>
-
-        <View style={styles.segmentedControl}>
-          {/** @type {Array<'compress'|'extract'|'preview'>} */ (
-            ['compress', 'extract', 'preview']
-          ).map((key) => (
-            <Pressable
-              key={key}
-              accessibilityRole="button"
-              accessibilityState={{ selected: !tool && mode === key, disabled: busy }}
-              disabled={busy}
-              onPress={() => changeMode(key)}
-              style={[
-                styles.segment,
-                !tool && mode === key && styles.segmentSelected,
-              ]}
-            >
-              <Text
-                style={[
-                  styles.segmentText,
-                  !tool && mode === key && styles.segmentTextSelected,
-                ]}
+              <Text accessibilityRole="header" style={styles.statusTitle}>Contraseña del comprimido</Text>
+              <Text style={styles.statusDetail} accessibilityLiveRegion="polite">{passwordPrompt}</Text>
+              <TextInput
+                accessibilityLabel="Contraseña del comprimido"
+                autoFocus
+                secureTextEntry
+                autoComplete="off"
+                autoCapitalize="none"
+                autoCorrect={false}
+                textContentType="none"
+                maxLength={127}
+                returnKeyType="go"
+                value={passwordInput}
+                onChangeText={setPasswordInput}
+                onSubmitEditing={() => passwordInput && closePasswordPrompt(passwordInput)}
+                style={styles.passwordInput}
+                keyboardAppearance={name}
+              />
+              <Pressable
+                accessibilityRole="button"
+                disabled={!passwordInput}
+                onPress={() => closePasswordPrompt(passwordInput)}
+                style={[styles.primaryButton, !passwordInput && styles.buttonDisabled]}
               >
-                {MODES[key].label}
-              </Text>
-            </Pressable>
-          ))}
-        </View>
-
-        <View style={styles.tools}>
-          {TOOLS.map(({ key, label }) => (
-            <ToolButton key={key} label={label} selected={tool === key} disabled={busy} onPress={() => changeTool(key)} />
-          ))}
-        </View>
-
-        <View style={styles.actionCard}>
-          <Text style={styles.cardTitle}>{activeTool?.label ?? currentMode.title}</Text>
-          <Text style={styles.cardDescription}>{activeTool?.description ?? currentMode.description}</Text>
-
-          {!tool && mode === 'compress' && (
-            <CompressionOptions level={level} partSize={partSize} password={compressionPassword} disabled={busy}
-              onLevel={setLevel} onPartSize={setPartSize} onPassword={setCompressionPassword} />
-          )}
-          {tool === 'cloud' && <WebDavOptions busy={busy} onOpen={openWebDav} />}
-          {tool === 'wifi' && <WifiOptions />}
-          {tool === 'vault' && (vault ? (
-            <>
-              <ToolButton label="Bloquear bóveda" onPress={lockVault} />
-              <VaultFiles root={vault} />
-            </>
-          ) : <ToolButton label="Desbloquear bóveda" disabled={busy} onPress={unlockVault} />)}
-          {(!tool || tool === 'verify' || tool === 'recover' || (tool === 'vault' && vault)) && (
-            <Pressable
-              accessibilityRole="button"
-              disabled={busy}
-              onPress={() => startOperation()}
-              style={({ pressed }) => [styles.primaryButton, pressed && styles.buttonPressed, busy && styles.buttonDisabled]}
-            >
-              <Text style={styles.primaryButtonText}>
-                {tool === 'vault' ? 'Extraer en la bóveda' : tool ? 'Seleccionar comprimido' : currentMode.action}
-              </Text>
-            </Pressable>
-          )}
-          {((!tool && mode !== 'compress') || tool === 'verify' || tool === 'recover' || (tool === 'vault' && vault)) && (
-            <ToolButton label="Seleccionar todos los volúmenes ZIP" disabled={busy} onPress={() => startOperation({ split: true })} />
-          )}
-        </View>
-
-        <View
-          style={[
-            styles.statusCard,
-            status.type === 'error' && styles.statusCardError,
-          ]}
-        >
-          <Text style={styles.statusEyebrow}>
-            {status.type === 'working'
-              ? 'EN PROCESO'
-              : status.type === 'success'
-                ? 'COMPLETADO'
-                : status.type === 'error'
-                  ? 'AVISO'
-                  : 'ESTADO'}
-          </Text>
-          <Text style={styles.statusTitle}>{status.title}</Text>
-          <Text style={styles.statusDetail}>{status.detail}</Text>
-          {extractionLocation && (
-            <Text style={styles.statusDetail}>
-              {Platform.OS === 'ios' ? 'Archivos › En mi iPhone › Descompresor › Extracciones' : 'Archivos › Descompresor'}
-              {' › '}{extractionLocation}
-            </Text>
-          )}
-
-          {status.type === 'working' || status.type === 'success' ? (
-            <View style={styles.progressContainer} accessibilityLiveRegion="polite">
-              {progress === null ? (
-                <ActivityIndicator color="#000" />
-              ) : (
-                <>
-                  <View
-                    accessibilityRole="progressbar"
-                    accessibilityValue={{ min: 0, max: 100, now: progress }}
-                    style={styles.progressTrack}
-                  >
-                    <View style={[styles.progressFill, { width: `${progress}%` }]} />
-                  </View>
-                  <Text style={styles.progressPercent}>{progress}%</Text>
-                </>
-              )}
+                <Text style={styles.primaryButtonText}>Continuar</Text>
+              </Pressable>
+              <Pressable accessibilityRole="button" onPress={() => closePasswordPrompt(null)} style={styles.passwordCancel}>
+                <Text style={styles.actionText}>Cancelar</Text>
+              </Pressable>
             </View>
-          ) : null}
+          </KeyboardAvoidingView>
+        </Modal>
+      )}
 
-          {canCancel ? (
-            <Pressable
-              accessibilityRole="button"
-              disabled={cancelRequested}
-              onPress={cancelOperation}
-              style={[styles.shareButton, cancelRequested && styles.buttonDisabled]}
-            >
-              <Text style={styles.shareButtonText}>{cancelRequested ? 'Cancelando…' : 'Cancelar'}</Text>
-            </Pressable>
-          ) : null}
+      <View style={styles.headerShell}>
+        <ScreenHeader title={screen === 'home' ? 'ZipCat' : title} disabled={busy}
+          onBack={workScreen ? () => navigate('home') : undefined} />
+      </View>
+      <ScrollView ref={scroll} style={styles.scroll} contentContainerStyle={styles.content}
+        keyboardShouldPersistTaps="handled" showsVerticalScrollIndicator={false}>
+        {screen === 'home' && (
+          <>
+            <CatIllustration home />
+            <WorkspaceTiles tiles={HOME_TILES} disabled={busy} onSelect={(key) => navigate(/** @type {Screen} */ (key))} />
+          </>
+        )}
 
-          {output?.parts && !busy && output.parts.map((part) => (
-            <ToolButton key={part.uri} label={'Compartir ' + part.name} onPress={() => shareOutput(part.uri)} />
-          ))}
-          {output && !output.parts && !busy ? (
-            <Pressable
-              accessibilityRole="button"
-              onPress={() => shareOutput()}
-              style={({ pressed }) => [
-                styles.shareButton,
-                pressed && styles.buttonPressed,
-              ]}
-            >
-              <Text style={styles.shareButtonText}>Compartir resultado</Text>
-            </Pressable>
-          ) : null}
+        {workScreen && (
+          <>
+            <CatIllustration icon={activeTool?.icon ?? currentMode?.icon} />
+            {mode === 'compress' ? (
+              <>
+                <Text accessibilityRole="header" style={styles.sectionTitle}>
+                  Archivos seleccionados{compressionAssets.length ? ` (${compressionAssets.length})` : ''}
+                </Text>
+                {compressionAssets.map((item, index) => (
+                  <FileRow key={item.uri + index} title={item.name} icon="document-outline"
+                    detail={typeof item.size === 'number' ? fileSize(item.size) : undefined} />
+                ))}
+                <Pressable accessibilityRole="button" accessibilityLabel="Añadir archivos" disabled={busy} onPress={selectCompressionFiles}
+                  style={({ pressed }) => [styles.softButton, (pressed || busy) && styles.buttonDisabled]}>
+                  <Ionicons name="add" size={18} color={colors.ink} importantForAccessibility="no" />
+                  <Text style={styles.actionText}>Añadir archivos</Text>
+                </Pressable>
+                <ToolField label="Nombre del archivo" value={archiveName} onChangeText={setArchiveName}
+                  placeholder="Nombre del ZIP" editable={!busy} maxLength={70} />
+                <FileRow title="Formato" detail="ZIP" icon="file-tray-outline" />
+                <Pressable accessibilityRole="button" accessibilityLabel="Opciones de compresión" accessibilityState={{ expanded: compressionExpanded, disabled: busy }}
+                  disabled={busy} onPress={() => setCompressionExpanded(!compressionExpanded)} style={styles.options}>
+                  <Ionicons name="options-outline" size={19} color={colors.ink} importantForAccessibility="no" />
+                  <Text style={[styles.actionText, styles.optionsLabel]}>Opciones de compresión</Text>
+                  <Ionicons name={compressionExpanded ? 'chevron-up' : 'chevron-down'} size={17} color={colors.muted} importantForAccessibility="no" />
+                </Pressable>
+                {compressionExpanded && (
+                  <CompressionOptions level={level} partSize={partSize} password={compressionPassword} disabled={busy}
+                    onLevel={setLevel} onPartSize={setPartSize} onPassword={setCompressionPassword} />
+                )}
+                <Pressable accessibilityRole="button" accessibilityLabel="Comprimir" disabled={busy || !compressionAssets.length} onPress={() => startOperation()}
+                  style={({ pressed }) => [styles.primaryButton, (pressed || busy || !compressionAssets.length) && styles.buttonDisabled]}>
+                  <Ionicons name="file-tray-full-outline" size={18} color={colors.strongText} importantForAccessibility="no" />
+                  <Text style={styles.primaryButtonText}>Comprimir</Text>
+                </Pressable>
+              </>
+            ) : (
+              <>
+                <View style={styles.actionCopy}>
+                  <Text accessibilityRole="header" style={styles.sectionTitle}>{currentMode?.title ?? activeTool?.headline}</Text>
+                  <Text style={styles.cardDescription}>{currentMode?.description ?? activeTool?.description}</Text>
+                </View>
+                {stagedScreen && (
+                  <>
+                    {selectedArchive && <FileRow title={selectedArchive.name} icon="file-tray-outline"
+                      detail={typeof selectedArchive.size === 'number' ? fileSize(selectedArchive.size) : undefined}
+                      disabled={busy} onPress={() => chooseArchive()} />}
+                    <Pressable accessibilityRole="button" disabled={busy} onPress={() => chooseArchive()}
+                      style={({ pressed }) => [styles.softButton, (pressed || busy) && styles.buttonDisabled]}>
+                      <Text style={styles.actionText}>{selectedArchive ? 'Elegir otro archivo' : 'Seleccionar comprimido'}</Text>
+                    </Pressable>
+                  </>
+                )}
+                {mode === 'extract' && <FileRow title="Extraer en" detail="ZipCat › Extracciones" icon="folder-outline" />}
+                {tool === 'cloud' && <WebDavOptions busy={busy} onOpen={openWebDav} />}
+                {tool === 'wifi' && <WifiOptions />}
+                {tool === 'vault' && (vault ? (
+                  <>
+                    <ToolButton label="Bloquear bóveda" onPress={lockVault} />
+                    <VaultFiles root={vault} />
+                  </>
+                ) : <ToolButton label="Desbloquear bóveda" selected disabled={busy} onPress={unlockVault} />)}
+                {(!!mode || tool === 'verify' || tool === 'recover' || (tool === 'vault' && vault)) && (
+                  <Pressable accessibilityRole="button" disabled={busy || (stagedScreen && !selectedArchive)} onPress={() => startOperation()}
+                    style={({ pressed }) => [styles.primaryButton, (pressed || busy || (stagedScreen && !selectedArchive)) && styles.buttonDisabled]}>
+                    <Text style={styles.primaryButtonText}>
+                      {tool === 'vault' ? 'Extraer en la bóveda' : tool === 'verify' ? 'Verificar archivo'
+                        : tool === 'recover' ? 'Recuperar archivo' : currentMode?.action}
+                    </Text>
+                  </Pressable>
+                )}
+                {(!!mode || tool === 'verify' || tool === 'recover' || (tool === 'vault' && vault)) && (
+                  <ToolButton label="Seleccionar todos los volúmenes ZIP" disabled={busy}
+                    onPress={() => stagedScreen ? chooseArchive(true) : startOperation({ split: true })} />
+                )}
+              </>
+            )}
+          </>
+        )}
+
+        {(screen === 'home' || screen === 'files') && (
+          <>
+            {screen === 'home' && <Text accessibilityRole="header" style={styles.sectionTitle}>Recientes</Text>}
+            {localFiles.length ? localFiles.slice(0, screen === 'home' ? 2 : undefined).map((item) => (
+              <FileRow key={item.uri} title={item.name} detail={item.detail} icon={item.directory ? 'folder-outline' : 'file-tray-outline'}
+                disabled={busy} onPress={() => shareOutput(undefined, item.directory ? { directory: item.directory } : { uri: item.uri })} />
+            )) : <Text style={styles.cardDescription}>Aquí aparecerán tus archivos guardados en ZipCat.</Text>}
+            {screen === 'files' && <ToolButton label="Abrir desde Archivos" disabled={busy} onPress={() => navigate('preview')} />}
+          </>
+        )}
+
+        {screen === 'activity' && (
+          activity.length ? activity.map((item, index) => (
+            <FileRow key={item.date + ':' + index} title={item.title} detail={item.detail}
+              icon={item.type === 'success' ? 'checkmark-circle-outline' : 'alert-circle-outline'} />
+          )) : <Text style={styles.cardDescription}>Las operaciones de esta sesión aparecerán aquí.</Text>
+        )}
+
+        {screen === 'settings' && (
+          <>
+            <Text accessibilityRole="header" style={styles.sectionTitle}>Apariencia</Text>
+            <View style={styles.themeRow}>
+              <ToolButton label="Sistema" selected={preference === 'system'} onPress={() => change('system')} />
+              <ToolButton label="Claro" selected={preference === 'light'} onPress={() => change('light')} />
+              <ToolButton label="Oscuro" selected={preference === 'dark'} onPress={() => change('dark')} />
+            </View>
+            <CatIllustration home />
+          </>
+        )}
+
+        {status !== INITIAL_STATUS && (
+          <View style={[styles.statusCard, status.type === 'error' && { borderColor: colors.error }]}>
+            <View style={styles.statusHeader}>
+              <Ionicons
+                name={status.type === 'success' ? 'checkmark-circle-outline' : status.type === 'error' ? 'alert-circle-outline' : 'time-outline'}
+                size={23}
+                color={status.type === 'success' ? colors.success : status.type === 'error' ? colors.error : colors.ink}
+                importantForAccessibility="no"
+              />
+              <Text style={[styles.statusTitle, styles.statusHeading]} accessibilityLiveRegion="polite">{status.title}</Text>
+            </View>
+            <Text style={styles.statusDetail}>{status.detail}</Text>
+            {extractionLocation && (
+              <Text style={styles.statusDetail}>
+                {Platform.OS === 'ios' ? 'Archivos › En mi iPhone › ZipCat › Extracciones' : 'Archivos › ZipCat'}
+                {' › '}{extractionLocation}
+              </Text>
+            )}
+
+            {(status.type === 'working' || status.type === 'success') && (
+              <View style={styles.progressContainer}>
+                {progress === null ? (
+                  <ActivityIndicator color={colors.ink} accessibilityLabel="Operación en curso" />
+                ) : (
+                  <>
+                    <View accessibilityRole="progressbar" accessibilityValue={{ min: 0, max: 100, now: progress }} style={styles.progressTrack}>
+                      <View style={[styles.progressFill, { width: `${progress}%` }]} />
+                    </View>
+                    <Text style={styles.progressPercent}>{progress}%</Text>
+                  </>
+                )}
+              </View>
+            )}
+
+            {canCancel && (
+              <ToolButton label={cancelRequested ? 'Cancelando…' : 'Cancelar'} disabled={cancelRequested} onPress={cancelOperation} />
+            )}
+            {output?.parts && !busy && output.parts.map((part) => (
+              <ToolButton key={part.uri} label={'Compartir ' + part.name} onPress={() => shareOutput(part.uri)} />
+            ))}
+            {output && !output.parts && !busy && (
+              <ToolButton label="Compartir resultado" selected onPress={() => shareOutput()} />
+            )}
+          </View>
+        )}
+
+      </ScrollView>
+      {!workScreen && (
+        <View style={styles.footerShell}>
+          <WorkspaceFooter selected={tab ?? 'home'} onSelect={navigate} disabled={busy} />
         </View>
-
-        <View style={styles.footer}>
-          <View style={styles.footerDot} />
-          <Text style={styles.footerText}>
-            Compresión, extracción y vista previa en el dispositivo
-          </Text>
-        </View>
-        </ScrollView>
-      </SafeAreaView>
-    </SafeAreaProvider>
+      )}
+    </SafeAreaView>
   );
 }
 
-const styles = StyleSheet.create({
-  safeArea: {
-    flex: 1,
-    backgroundColor: '#fff',
-  },
-  content: {
-    flexGrow: 1,
-    paddingHorizontal: 24,
-    paddingTop: 32,
-    paddingBottom: 28,
-  },
-  header: {
-    marginBottom: 28,
-  },
-  kicker: {
-    color: '#666',
-    fontSize: 11,
-    fontWeight: '700',
-    letterSpacing: 1.4,
-    marginBottom: 8,
-  },
-  title: {
-    color: '#000',
-    fontSize: 42,
-    fontWeight: '900',
-    letterSpacing: -1.5,
-  },
-  subtitle: {
-    color: '#555',
-    fontSize: 16,
-    lineHeight: 23,
-    marginTop: 8,
-  },
-  segmentedControl: {
-    flexDirection: 'row',
-    borderColor: '#000',
-    borderRadius: 14,
-    borderWidth: 2,
-    marginBottom: 18,
-    overflow: 'hidden',
-  },
-  segment: {
-    alignItems: 'center',
-    flex: 1,
-    paddingVertical: 14,
-  },
-  segmentSelected: {
-    backgroundColor: '#000',
-  },
-  segmentText: {
-    color: '#000',
-    fontSize: 12,
-    fontWeight: '800',
-    letterSpacing: 0.8,
-  },
-  segmentTextSelected: {
-    color: '#fff',
-  },
-  tools: { flexDirection: 'row', flexWrap: 'wrap', gap: 8, marginBottom: 18 },
-  actionCard: {
-    backgroundColor: '#f5f5f5',
-    borderColor: '#ddd',
-    borderWidth: 1,
-    borderRadius: 24,
-    padding: 20,
-    gap: 12,
-  },
-  cardTitle: {
-    color: '#111',
-    fontSize: 28,
-    fontWeight: '800',
-    letterSpacing: -0.5,
-  },
-  cardDescription: {
-    color: '#555',
-    fontSize: 15,
-    lineHeight: 22,
-  },
-  primaryButton: {
-    alignItems: 'center',
-    backgroundColor: '#111',
-    borderRadius: 14,
-    justifyContent: 'center',
-    minHeight: 56,
-    paddingHorizontal: 18,
-  },
-  primaryButtonText: {
-    color: '#fff',
-    fontSize: 15,
-    fontWeight: '800',
-  },
-  buttonPressed: {
-    opacity: 0.72,
-  },
-  buttonDisabled: {
-    opacity: 0.65,
-  },
-  passwordBackdrop: {
-    flex: 1,
-    justifyContent: 'center',
-    paddingHorizontal: 24,
-    backgroundColor: '#0008',
-  },
-  passwordCard: {
-    backgroundColor: '#fff',
-  },
-  passwordInput: {
-    color: '#000',
-    fontSize: 16,
-    minHeight: 48,
-    marginTop: 16,
-    paddingHorizontal: 12,
-    borderWidth: 1,
-    borderColor: '#777',
-    borderRadius: 8,
-  },
-  passwordCancelText: { color: '#111' },
-  passwordCancel: {
-    minHeight: 44,
-    alignItems: 'center',
-    justifyContent: 'center',
-    marginTop: 8,
-  },
-  statusCard: {
-    borderColor: '#ddd',
-    borderRadius: 18,
-    borderWidth: 1,
-    marginTop: 18,
-    padding: 20,
-  },
-  statusCardError: {
-    borderColor: '#000',
-  },
-  statusEyebrow: {
-    color: '#777',
-    fontSize: 10,
-    fontWeight: '800',
-    letterSpacing: 1.2,
-  },
-  statusTitle: {
-    color: '#000',
-    fontSize: 18,
-    fontWeight: '800',
-    marginTop: 8,
-  },
-  statusDetail: {
-    color: '#555',
-    fontSize: 14,
-    lineHeight: 20,
-    marginTop: 6,
-  },
-  progressContainer: {
-    marginTop: 16,
-  },
-  progressTrack: {
-    backgroundColor: '#ddd',
-    borderRadius: 5,
-    height: 8,
-    overflow: 'hidden',
-  },
-  progressFill: {
-    backgroundColor: '#000',
-    height: '100%',
-  },
-  progressPercent: {
-    color: '#000',
-    fontSize: 12,
-    fontWeight: '800',
-    marginTop: 6,
-  },
-  shareButton: {
-    alignItems: 'center',
-    backgroundColor: '#000',
-    borderRadius: 12,
-    marginTop: 16,
-    paddingHorizontal: 16,
-    paddingVertical: 13,
-  },
-  shareButtonText: {
-    color: '#fff',
-    fontSize: 14,
-    fontWeight: '800',
-  },
-  footer: {
-    alignItems: 'center',
-    flexDirection: 'row',
-    justifyContent: 'center',
-    marginTop: 24,
-  },
-  footerDot: {
-    backgroundColor: '#000',
-    borderRadius: 4,
-    height: 8,
-    marginRight: 8,
-    width: 8,
-  },
-  footerText: {
-    color: '#777',
-    fontSize: 12,
-  },
-});
+/** @param {import('./Appearance').ThemeColors} colors */
+function createStyles(colors) {
+  return StyleSheet.create({
+    safeArea: { flex: 1, backgroundColor: colors.canvas },
+    headerShell: { width: '100%', maxWidth: 545, paddingHorizontal: 15, alignSelf: 'center' },
+    scroll: { flex: 1 },
+    content: { width: '100%', maxWidth: 545, alignSelf: 'center', paddingHorizontal: 24, paddingBottom: 16, gap: 9 },
+    footerShell: { width: '100%', maxWidth: 545, alignSelf: 'center', paddingHorizontal: 24, paddingTop: 6, paddingBottom: 5 },
+    actionCopy: { gap: 4, paddingBottom: 2 },
+    sectionTitle: { color: colors.ink, fontSize: 15, fontFamily: type.heavy },
+    cardDescription: { color: colors.muted, fontSize: 14, lineHeight: 20, fontFamily: type.regular },
+    options: {
+      minHeight: 44, flexDirection: 'row', alignItems: 'center', gap: 8, paddingHorizontal: 11, paddingVertical: 8,
+      borderWidth: 1, borderRadius: 13, borderColor: colors.border, backgroundColor: colors.surface,
+    },
+    optionsLabel: { flex: 1 },
+    actionText: { color: colors.ink, fontSize: 14, fontFamily: type.bold },
+    softButton: {
+      minHeight: 46, flexDirection: 'row', alignItems: 'center', justifyContent: 'center',
+      padding: 9, gap: 6, borderWidth: 1, borderRadius: 14, borderColor: colors.border, backgroundColor: colors.inset,
+    },
+    primaryButton: {
+      backgroundColor: colors.strong, borderRadius: 15, minHeight: 48, paddingVertical: 10,
+      paddingHorizontal: 12, alignItems: 'center', justifyContent: 'center', flexDirection: 'row', gap: 8,
+    },
+    primaryButtonText: { flexShrink: 1, color: colors.strongText, fontSize: 15, fontFamily: type.heavy, textAlign: 'center' },
+    buttonDisabled: { opacity: 0.58 },
+    themeRow: { flexDirection: 'row', flexWrap: 'wrap', gap: 8 },
+    passwordBackdrop: { flex: 1, justifyContent: 'center', paddingHorizontal: 20, backgroundColor: colors.overlay },
+    passwordCard: { maxWidth: 440, width: '100%', alignSelf: 'center' },
+    passwordInput: {
+      color: colors.ink, backgroundColor: colors.canvas, fontSize: 16, minHeight: 48, paddingHorizontal: 12,
+      borderWidth: 1, borderColor: colors.inputBorder, borderRadius: 13, fontFamily: type.regular,
+    },
+    passwordCancel: { minHeight: 44, alignItems: 'center', justifyContent: 'center' },
+    actionIcon: { width: 43, height: 43, borderRadius: 15, backgroundColor: colors.inset, alignItems: 'center', justifyContent: 'center' },
+    statusCard: { backgroundColor: colors.surface, borderColor: colors.border, borderRadius: 16, borderWidth: 1, padding: 12, gap: 8 },
+    statusHeader: { flexDirection: 'row', alignItems: 'center', gap: 8 },
+    statusHeading: { flex: 1 },
+    statusTitle: { color: colors.ink, fontSize: 17, fontFamily: type.heavy },
+    statusDetail: { color: colors.muted, fontSize: 14, lineHeight: 20, fontFamily: type.regular },
+    progressContainer: { flexDirection: 'row', alignItems: 'center', gap: 10, minHeight: 26 },
+    progressTrack: { flex: 1, backgroundColor: colors.inset, borderRadius: 5, height: 8, overflow: 'hidden' },
+    progressFill: { backgroundColor: colors.accentBorder, height: '100%' },
+    progressPercent: { color: colors.ink, fontSize: 13, fontFamily: type.bold, fontVariant: ['tabular-nums'] },
+  });
+}

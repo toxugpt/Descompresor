@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { Image } from 'expo-image';
 import { Directory, FileMode } from 'expo-file-system';
 import { getIpAddressAsync, getNetworkStateAsync, NetworkStateType } from 'expo-network';
@@ -6,18 +6,20 @@ import { AppState, Pressable, StyleSheet, Text, TextInput, View } from 'react-na
 import { VideoPreview, fileSize, previewType } from './ArchivePreview';
 import { pickArchiveForPreview } from './previewSource';
 import utils from './extractionUtils';
+import { type, useAppTheme } from './Appearance';
 
 const { TEXT_PREVIEW_BYTES } = utils;
 
 /** @param {{label: string, onPress: () => void, disabled?: boolean, selected?: boolean}} props */
 export function ToolButton({ label, onPress, disabled, selected }) {
+  const styles = useToolStyles();
   return (
     <Pressable
       accessibilityRole="button"
       accessibilityState={{ disabled, selected }}
       disabled={disabled}
       onPress={onPress}
-      style={[styles.button, selected && styles.selected, disabled && styles.disabled]}
+      style={({ pressed }) => [styles.button, selected && styles.selected, (disabled || pressed) && styles.disabled]}
     >
       <Text style={[styles.buttonLabel, selected && styles.selectedLabel]}>{label}</Text>
     </Pressable>
@@ -26,6 +28,8 @@ export function ToolButton({ label, onPress, disabled, selected }) {
 
 /** @param {import('react-native').TextInputProps & {label: string}} props */
 export function ToolField({ label, ...props }) {
+  const { colors, name } = useAppTheme();
+  const styles = useToolStyles();
   return (
     <View style={styles.fieldGroup}>
       <Text style={styles.label}>{label}</Text>
@@ -34,6 +38,8 @@ export function ToolField({ label, ...props }) {
         autoCapitalize="none"
         autoComplete="off"
         autoCorrect={false}
+        placeholderTextColor={colors.muted}
+        keyboardAppearance={name}
         style={styles.field}
         {...props}
       />
@@ -44,6 +50,7 @@ export function ToolField({ label, ...props }) {
 /** @param {{level: number, partSize: number, password: string, onLevel: (value: number) => void,
  * onPartSize: (value: number) => void, onPassword: (value: string) => void, disabled: boolean}} props */
 export function CompressionOptions({ level, partSize, password, onLevel, onPartSize, onPassword, disabled }) {
+  const styles = useToolStyles();
   const levels = /** @type {const} */ ([[1, 'Rápida'], [6, 'Normal'], [9, 'Máxima']]);
   const sizes = /** @type {const} */ ([[0, 'Un ZIP'], [20_000_000, '20 MB'], [25_000_000, '25 MB']]);
   return (
@@ -70,6 +77,7 @@ export function CompressionOptions({ level, partSize, password, onLevel, onPartS
 
 /** @param {{busy: boolean, onOpen: (address: string, user: string, password: string, preview: boolean) => void}} props */
 export function WebDavOptions({ busy, onOpen }) {
+  const styles = useToolStyles();
   const [address, setAddress] = useState('');
   const [user, setUser] = useState('');
   const [password, setPassword] = useState('');
@@ -94,6 +102,7 @@ export function WebDavOptions({ busy, onOpen }) {
 }
 
 export function WifiOptions() {
+  const styles = useToolStyles();
   const [selected, setSelected] = useState(/** @type {import('./previewSource').PreviewSource | null} */ (null));
   const [url, setUrl] = useState('');
   const [message, setMessage] = useState('');
@@ -187,6 +196,7 @@ export function WifiOptions() {
 
 /** @param {{root: Directory}} props */
 export function VaultFiles({ root }) {
+  const styles = useToolStyles();
   const [parts, setParts] = useState(/** @type {string[]} */ ([]));
   const [opened, setOpened] = useState(/** @type {{name: string, uri: string, kind: string, text?: string, truncated?: boolean} | null} */ (null));
   const [message, setMessage] = useState('');
@@ -272,18 +282,27 @@ export function VaultFiles({ root }) {
   );
 }
 
-const styles = StyleSheet.create({
-  group: { gap: 10, marginVertical: 8 },
-  row: { flexDirection: 'row', flexWrap: 'wrap', gap: 8 },
-  button: { minHeight: 44, paddingHorizontal: 10, paddingVertical: 8, justifyContent: 'center', borderWidth: 1, borderColor: '#333', borderRadius: 8 },
-  selected: { backgroundColor: '#111' },
-  buttonLabel: { fontWeight: '700', color: '#111' },
-  selectedLabel: { color: '#fff' },
-  disabled: { opacity: 0.45 },
-  label: { fontWeight: '700', color: '#111' },
-  detail: { color: '#505050', lineHeight: 21 },
-  fieldGroup: { gap: 6 },
-  field: { minHeight: 46, borderWidth: 1, borderColor: '#777', borderRadius: 8, paddingHorizontal: 12, color: '#111' },
-  link: { fontWeight: '700', color: '#111', lineHeight: 21 },
-  media: { height: 270, width: '100%', backgroundColor: '#111' },
-});
+function useToolStyles() {
+  const { colors } = useAppTheme();
+  return useMemo(() => StyleSheet.create({
+    group: { gap: 10, marginVertical: 3 },
+    row: { flexDirection: 'row', flexWrap: 'wrap', gap: 7 },
+    button: {
+      minHeight: 44, paddingHorizontal: 11, paddingVertical: 8, justifyContent: 'center',
+      borderWidth: 1, borderColor: colors.inputBorder, borderRadius: 13,
+    },
+    selected: { backgroundColor: colors.strong, borderColor: colors.strong },
+    buttonLabel: { fontFamily: type.bold, color: colors.ink, fontSize: 13, textAlign: 'center' },
+    selectedLabel: { color: colors.strongText },
+    disabled: { opacity: 0.62 },
+    label: { fontFamily: type.heavy, color: colors.ink },
+    detail: { color: colors.muted, fontFamily: type.regular, fontSize: 14, lineHeight: 21 },
+    fieldGroup: { gap: 6 },
+    field: {
+      minHeight: 47, borderWidth: 1, borderColor: colors.inputBorder, borderRadius: 13,
+      backgroundColor: colors.canvas, paddingHorizontal: 12, color: colors.ink, fontFamily: type.regular,
+    },
+    link: { fontFamily: type.heavy, color: colors.ink, lineHeight: 21, padding: 10, backgroundColor: colors.inset, borderRadius: 12 },
+    media: { height: 270, width: '100%', backgroundColor: colors.media, borderRadius: 13, overflow: 'hidden' },
+  }), [colors]);
+}

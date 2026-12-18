@@ -7,5 +7,5 @@
     "strict": false,
     "types": ["node", "react"]
   },
-  "include": ["App.js", "archiveStorage.js", "extractionUtils.js", "zipArchives.js", "index.js"]
+  "include": ["App.js", "archiveStorage.js", "extractionUtils.js", "zipArchives.js", "index.js", "assets/images.d.ts", "src/app/**/*.js"]
 }

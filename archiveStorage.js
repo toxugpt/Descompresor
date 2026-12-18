@@ -22,6 +22,7 @@ function removeTemporary(item) {
 
 /** @param {{uri: string}[]} picked */
 export function removePickerCopies(picked) {
+  if (!picked.some(({ uri }) => uri.startsWith('file://'))) return;
   const pickerRoot = new Directory(Paths.cache, 'DocumentPicker').uri.replace(/\/?$/, '/');
   for (const { uri } of picked) {
     if (uri.startsWith(pickerRoot)) removeTemporary(new File(uri));
@@ -125,7 +126,7 @@ async function createZip(temporary, sources, signal, { onProgress, level, passwo
  * @param {{name: string, uri: string}[]} assets
  * @param {AbortSignal} signal
  * @param {(done: number, total: number) => void} onProgress
- * @param {{level: number, password: string, partSize: number}} options
+ * @param {{level: number, password: string, partSize: number, archiveName?: string}} options
  */
 export async function compressSelectedFiles(assets, signal, onProgress, options) {
   if (options.password && (Array.from(options.password.trim()).length < 12 ||
@@ -141,14 +142,17 @@ export async function compressSelectedFiles(assets, signal, onProgress, options)
       return { name: `${index + 1}_${getSafeFileName(name)}`, file };
     });
     const parts = await createZip(temporary, files, signal, { ...options, onProgress });
-    const base = `descompresor-${id}`;
+    const requested = options.archiveName?.trim().replace(/\.zip$/i, '');
+    const name = requested ? getSafeFileName(requested) : `ZipCat-${id}`;
+    const root = new Directory(Paths.document, 'Extracciones');
+    const taken = new File(Paths.document, name + '.zip').exists || new Directory(root, name).exists;
+    const base = taken ? name + '-' + id.slice(0, 8) : name;
     signal.throwIfAborted();
     if (parts.length === 1) {
       const target = new File(Paths.document, base + '.zip');
       await parts[0].move(target, { overwrite: false });
       return [target];
     }
-    const root = new Directory(Paths.document, 'Extracciones');
     root.create({ intermediates: true, idempotent: true });
     const pending = new Directory(directory, 'partes');
     pending.create();
@@ -243,7 +247,7 @@ export async function inspectSelectedArchive(asset, format, signal, password = '
   const { reader, path, native, close } = await openArchive(asset, signal);
   try {
     if (format === 'rar') {
-      if (!native) throw new Error('Para abrir RAR instala una compilación nativa de Descompresor.');
+      if (!native) throw new Error('Para abrir RAR instala una compilación nativa de ZipCat.');
       const result = await cancelNativeWithSignal(native, signal, () => native.inspect(path, password));
       return JSON.parse(result);
     }
@@ -346,7 +350,7 @@ async function extractOpenArchive(asset, format, signal, onProgress, password, o
   let total = 0;
   let entries = 0;
   if (format === 'rar') {
-    if (!native) throw new Error('Para extraer RAR instala una compilación nativa de Descompresor.');
+    if (!native) throw new Error('Para extraer RAR instala una compilación nativa de ZipCat.');
     const index = JSON.parse(await cancelNativeWithSignal(native, signal, () => native.inspect(path, password)));
     if (!password && index.some((entry) => entry.encrypted)) {
       throw Object.assign(new Error('El RAR necesita una contraseña.'), { code: 'RAR_PASSWORD_REQUIRED' });
@@ -473,7 +477,7 @@ export async function prepareEntryPreview(asset, format, entry, signal, password
     const parts = entry.name.split('/');
     let file;
     if (format === 'rar') {
-      if (!native) throw new Error('Para abrir RAR instala una compilación nativa de Descompresor.');
+      if (!native) throw new Error('Para abrir RAR instala una compilación nativa de ZipCat.');
       const root = new Directory(work, 'resultado');
       await cancelNativeWithSignal(native, signal, () =>
         native.unarchive(path, nativePath(root.uri), limit, password, entry.id, '', prefixBytes));
@@ -570,4 +574,26 @@ export async function getPrivateVault() {
     if (child instanceof Directory && /^\.en-curso-[0-9a-f-]{36}$/.test(child.name)) removeTemporary(child);
   }
   return vault;
+}
+
+export function listPublicResults() {
+  try {
+    const extracts = new Directory(Paths.document, 'Extracciones');
+    const files = Paths.document.list().filter((item) => item instanceof File && /\.zip$/i.test(item.name));
+    const visible = extracts.exists ? extracts.list().filter((item) => !item.name.startsWith('En curso ')) : [];
+    return [...files, ...visible].map((item) => {
+      const info = item.info();
+      return {
+        uri: item.uri,
+        name: item.name,
+        directory: item instanceof Directory ? item : undefined,
+        detail: item instanceof Directory ? 'Carpeta' : Math.max(0.1, item.size / 1024 ** 2).toLocaleString('es', {
+          maximumFractionDigits: 1,
+        }) + ' MB',
+        modified: info.modificationTime ?? 0,
+      };
+    }).sort((left, right) => right.modified - left.modified);
+  } catch {
+    return [];
+  }
 }

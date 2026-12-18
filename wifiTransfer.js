@@ -9,7 +9,7 @@ import { HEADER_LIMIT, parseWifiRequest, privateWifiAddress } from './wifiProtoc
 const { CHUNK_BYTES, getOutputLimit, getSafeFileName } = utils;
 const SESSION_MINUTES = 20;
 const HOME = `<!doctype html><html lang="es"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Descompresor · Transferencia Wi-Fi</title><link rel="stylesheet" href="style.css">
+<title>ZipCat · Transferencia Wi-Fi</title><link rel="stylesheet" href="style.css">
 <main><h1>Transferencia Wi-Fi</h1><p><a href="archivo">Descargar el archivo seleccionado en el teléfono</a></p>
 <form><label>Archivos para enviar al teléfono <input type="file" multiple required></label>
 <button>Enviar</button></form><progress hidden></progress><p role="status"></p></main><script src="app.js" defer></script></html>`;
@@ -213,7 +213,7 @@ export async function startWifiTransfer(host, outgoing, signal, report) {
       }
       const expectedHost = host + ':' + server.address()?.port;
       if (request.headers.get('host') !== expectedHost || !request.path.startsWith(route)) {
-        send('404 Not Found', 'Abre el enlace que muestra Descompresor.');
+        send('404 Not Found', 'Abre el enlace que muestra ZipCat.');
         return;
       }
       const path = request.path.slice(route.length);
@@ -230,7 +230,7 @@ export async function startWifiTransfer(host, outgoing, signal, report) {
       const encodedName = request.headers.get('x-descompresor-name');
       const origin = request.headers.get('origin');
       if (!encodedName || (origin && origin !== 'http://' + expectedHost)) {
-        return send('403 Forbidden', 'Inicia la transferencia desde la página de Descompresor.');
+        return send('403 Forbidden', 'Inicia la transferencia desde la página de ZipCat.');
       }
       if (activeUpload) return send('409 Conflict', 'Ya hay un envío en curso.');
       if (request.size > getOutputLimit(Paths.availableDiskSpace)) return send('413 Content Too Large', 'No hay espacio libre.');

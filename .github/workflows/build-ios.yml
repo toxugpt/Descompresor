@@ -70,11 +70,11 @@ jobs:
           test -n "$APP_PATH"
           cp -R "$APP_PATH" Payload/
 
-          zip -qry Descompresor.ipa Payload
+          zip -qry ZipCat.ipa Payload
 
       - name: Subir archivo IPA
         uses: actions/upload-artifact@v4
         with:
-          name: Descompresor-iOS
-          path: Descompresor.ipa
+          name: ZipCat-iOS
+          path: ZipCat.ipa
           retention-days: 7

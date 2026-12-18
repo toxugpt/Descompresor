@@ -1,4 +1,5 @@
-import { useRef, useState } from 'react';
+import Ionicons from '@expo/vector-icons/Ionicons';
+import { useMemo, useRef, useState } from 'react';
 import { useEvent } from 'expo';
 import { Image } from 'expo-image';
 import { ActivityIndicator, FlatList, KeyboardAvoidingView, Modal, Platform, Pressable, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native';
@@ -7,6 +8,7 @@ import { VideoView, useVideoPlayer } from 'expo-video';
 import { inspectSelectedArchive, prepareEntryPreview } from './archiveStorage';
 import utils from './extractionUtils';
 import { passwordChallenge } from './zipArchives';
+import { type, useAppTheme } from './Appearance';
 
 const { getArchiveExtension, TEXT_PREVIEW_BYTES } = utils;
 const MIB = 1024 ** 2;
@@ -32,10 +34,11 @@ export function fileSize(size) {
 
 /** @param {{uri: string}} props */
 export function VideoPreview({ uri }) {
+  const { colors } = useAppTheme();
   const player = useVideoPlayer({ uri });
   const { status } = useEvent(player, 'statusChange', { status: player.status });
-  if (status === 'error') return <Text style={styles.error}>Este dispositivo no pudo reproducir el vídeo.</Text>;
-  return <VideoView style={styles.media} player={player} nativeControls contentFit="contain" />;
+  if (status === 'error') return <Text style={{ color: colors.error, padding: 16 }}>Este dispositivo no pudo reproducir el vídeo.</Text>;
+  return <VideoView style={{ flex: 1, width: '100%', backgroundColor: colors.media }} player={player} nativeControls contentFit="contain" />;
 }
 
 /** @typedef {import('./zipArchives').ArchiveEntry} ArchiveEntry */
@@ -43,6 +46,8 @@ export function VideoPreview({ uri }) {
 
 /** @param {{asset: import('./previewSource').PreviewSource, format: 'zip'|'rar', onClose: () => void}} props */
 export default function ArchivePreview({ asset, format, onClose }) {
+  const { colors, name } = useAppTheme();
+  const styles = useMemo(() => createStyles(colors), [colors]);
   const [entries, setEntries] = useState(/** @type {ArchiveEntry[]|null} */ (null));
   const [preview, setPreview] = useState(/** @type {Preview|null} */ (null));
   const [loading, setLoading] = useState(true);
@@ -151,18 +156,18 @@ export default function ArchivePreview({ asset, format, onClose }) {
         <KeyboardAvoidingView style={styles.surface} behavior={Platform.OS === 'ios' ? 'padding' : undefined}>
           <View style={styles.toolbar}>
             {preview || (challenge && entries) ? (
-              <Pressable onPress={goBack} accessibilityRole="button" style={styles.toolbarButton}>
-                <Text style={styles.action}>Volver</Text>
+              <Pressable onPress={goBack} accessibilityLabel="Volver" accessibilityRole="button" style={styles.toolbarButton}>
+                <Ionicons name="chevron-back" size={23} color={colors.ink} importantForAccessibility="no" />
               </Pressable>
             ) : null}
             <Text numberOfLines={1} accessibilityRole="header" style={styles.title}>{heading}</Text>
-            <Pressable onPress={close} accessibilityRole="button" style={styles.toolbarButton}>
-              <Text style={styles.action}>Cerrar</Text>
+            <Pressable onPress={close} accessibilityLabel="Cerrar vista previa" accessibilityRole="button" style={styles.toolbarButton}>
+              <Ionicons name="close" size={23} color={colors.ink} importantForAccessibility="no" />
             </Pressable>
           </View>
           {loading && (
             <View style={styles.notice}>
-              <ActivityIndicator color="#000" accessibilityLabel="Leyendo archivo" />
+              <ActivityIndicator color={colors.ink} accessibilityLabel="Leyendo archivo" />
               <Text style={styles.detail}>Leyendo el comprimido…</Text>
             </View>
           )}
@@ -175,7 +180,7 @@ export default function ArchivePreview({ asset, format, onClose }) {
               <TextInput
                 accessibilityLabel="Contraseña del comprimido"
                 autoFocus secureTextEntry autoCapitalize="none" autoCorrect={false} autoComplete="off"
-                textContentType="none" maxLength={127} returnKeyType="go" value={passwordInput}
+                textContentType="none" maxLength={127} returnKeyType="go" value={passwordInput} keyboardAppearance={name}
                 onChangeText={setPasswordInput}
                 onSubmitEditing={() => passwordInput && open(challenge.entry, passwordInput)}
                 style={styles.field}
@@ -206,26 +211,39 @@ export default function ArchivePreview({ asset, format, onClose }) {
           )}
           {!preview && !challenge && entries && (
             <>
-              <TextInput
-                accessibilityLabel="Buscar dentro del comprimido" placeholder="Buscar por nombre"
-                placeholderTextColor="#666" value={query} onChangeText={setQuery} autoCorrect={false}
-                style={[styles.field, styles.search]}
-              />
+              <View style={styles.search}>
+                <Ionicons name="search-outline" size={20} color={colors.muted} importantForAccessibility="no" />
+                <TextInput
+                  accessibilityLabel="Buscar dentro del comprimido" placeholder="Buscar por nombre"
+                  placeholderTextColor={colors.muted} value={query} onChangeText={setQuery} autoCorrect={false}
+                  clearButtonMode="while-editing" keyboardAppearance={name} style={styles.searchInput}
+                />
+              </View>
               <FlatList
                 data={shown}
                 keyExtractor={(item) => String(item.id)}
                 keyboardShouldPersistTaps="handled"
-                ListEmptyComponent={<Text style={styles.notice}>{match ? 'Sin coincidencias.' : 'El comprimido está vacío.'}</Text>}
+                contentContainerStyle={styles.list}
+                ListEmptyComponent={<Text style={styles.empty}>{match ? 'Sin coincidencias.' : 'El comprimido está vacío.'}</Text>}
                 renderItem={({ item }) => {
+                  const type = previewType(item.name);
+                  const icon = item.directory ? 'folder-outline'
+                    : type === 'image' ? 'image-outline' : type === 'video' ? 'film-outline' : 'document-text-outline';
                   const content = (
                     <>
-                      <Text style={styles.entry}>{item.name}</Text>
-                      <Text style={styles.detail}>{item.directory ? 'Carpeta' : fileSize(item.size)}</Text>
+                      <View style={styles.entryIcon} aria-hidden>
+                        <Ionicons name={icon} size={19} color={colors.ink} />
+                      </View>
+                      <View style={styles.entryCopy}>
+                        <Text style={styles.entry}>{item.name}</Text>
+                        <Text style={styles.detail}>{item.directory ? 'Carpeta' : fileSize(item.size)}</Text>
+                      </View>
+                      {!item.directory && <Ionicons name="chevron-forward" size={17} color={colors.muted} importantForAccessibility="no" />}
                     </>
                   );
                   return item.directory
                     ? <View style={styles.row}>{content}</View>
-                    : <Pressable style={styles.row} accessibilityRole="button" disabled={loading}
+                    : <Pressable style={({ pressed }) => [styles.row, pressed && styles.disabled]} accessibilityRole="button" disabled={loading}
                         onPress={() => open(item, password.current)}>{content}</Pressable>;
                 }}
               />
@@ -237,22 +255,43 @@ export default function ArchivePreview({ asset, format, onClose }) {
   );
 }
 
-const styles = StyleSheet.create({
-  surface: { flex: 1, backgroundColor: '#fff' },
-  toolbar: { minHeight: 56, flexDirection: 'row', alignItems: 'center', paddingHorizontal: 16, gap: 12, borderBottomWidth: 1, borderColor: '#ddd' },
-  toolbarButton: { minHeight: 44, justifyContent: 'center', paddingHorizontal: 4 },
-  title: { flex: 1, fontSize: 17, fontWeight: '700', color: '#000' },
-  action: { fontWeight: '700', color: '#111' },
-  notice: { padding: 20, gap: 12 },
-  error: { padding: 16, color: '#9b1c1c' },
-  field: { minHeight: 46, borderWidth: 1, borderColor: '#777', borderRadius: 8, paddingHorizontal: 12, fontSize: 16, color: '#000' },
-  search: { margin: 16 },
-  button: { minHeight: 46, backgroundColor: '#000', borderRadius: 8, justifyContent: 'center', alignItems: 'center' },
-  buttonText: { color: '#fff', fontWeight: '700' },
-  disabled: { opacity: 0.6 },
-  row: { paddingHorizontal: 20, paddingVertical: 12, borderBottomWidth: 1, borderColor: '#eee' },
-  entry: { fontWeight: '600', color: '#111' },
-  detail: { color: '#555', marginTop: 4 },
-  textPreview: { fontFamily: Platform.OS === 'ios' ? 'Menlo' : 'monospace', color: '#111', lineHeight: 21 },
-  media: { flex: 1, width: '100%', backgroundColor: '#111' },
-});
+/** @param {import('./Appearance').ThemeColors} colors */
+function createStyles(colors) {
+  return StyleSheet.create({
+    surface: { flex: 1, backgroundColor: colors.canvas },
+    toolbar: {
+      minHeight: 62, flexDirection: 'row', alignItems: 'center', paddingHorizontal: 16, paddingVertical: 8,
+      gap: 10, backgroundColor: colors.surface, borderBottomWidth: 1, borderColor: colors.border,
+    },
+    toolbarButton: {
+      width: 44, height: 44, borderRadius: 16, backgroundColor: colors.inset, justifyContent: 'center', alignItems: 'center',
+    },
+    title: { flex: 1, fontSize: 17, fontFamily: type.heavy, color: colors.ink, letterSpacing: -0.3 },
+    notice: { padding: 19, gap: 12 },
+    error: { padding: 16, color: colors.error, backgroundColor: colors.inset },
+    field: {
+      minHeight: 48, borderWidth: 1, borderColor: colors.inputBorder, borderRadius: 13,
+      backgroundColor: colors.surface, paddingHorizontal: 12, fontSize: 16, color: colors.ink, fontFamily: type.regular,
+    },
+    search: {
+      flexDirection: 'row', alignItems: 'center', gap: 8, margin: 16, paddingHorizontal: 12,
+      borderRadius: 15, backgroundColor: colors.surface, borderWidth: 1, borderColor: colors.inputBorder,
+    },
+    searchInput: { flex: 1, minHeight: 45, paddingVertical: 6, color: colors.ink, fontSize: 15, fontFamily: type.regular },
+    button: { minHeight: 46, backgroundColor: colors.accent, borderRadius: 14, justifyContent: 'center', alignItems: 'center' },
+    buttonText: { color: colors.accentText, fontFamily: type.heavy },
+    disabled: { opacity: 0.63 },
+    list: { paddingHorizontal: 16, paddingBottom: 16, gap: 7 },
+    row: {
+      flexDirection: 'row', alignItems: 'center', gap: 11, minHeight: 58, padding: 8, borderRadius: 15,
+      borderWidth: 1, borderColor: colors.border, backgroundColor: colors.surface,
+    },
+    entryIcon: { width: 36, height: 36, borderRadius: 13, backgroundColor: colors.inset, justifyContent: 'center', alignItems: 'center' },
+    entryCopy: { flex: 1, gap: 2 },
+    entry: { fontFamily: type.heavy, color: colors.ink, fontSize: 14 },
+    detail: { color: colors.muted, fontFamily: type.regular, fontSize: 13, lineHeight: 18 },
+    empty: { padding: 12, color: colors.muted },
+    textPreview: { fontFamily: Platform.OS === 'ios' ? 'Menlo' : 'monospace', color: colors.ink, lineHeight: 21 },
+    media: { flex: 1, width: '100%', backgroundColor: colors.media },
+  });
+}

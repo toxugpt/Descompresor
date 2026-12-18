@@ -57,7 +57,7 @@ class ExtractionDocumentsProvider : DocumentsProvider() {
     val mime = if (file.isDirectory) Document.MIME_TYPE_DIR else
       MimeTypeMap.getSingleton().getMimeTypeFromExtension(file.extension.lowercase(Locale.ROOT)) ?: "application/octet-stream"
     newRow().add(Document.COLUMN_DOCUMENT_ID, id)
-      .add(Document.COLUMN_DISPLAY_NAME, if (id == ROOT_ID) "Descompresor" else file.name)
+      .add(Document.COLUMN_DISPLAY_NAME, if (id == ROOT_ID) "ZipCat" else file.name)
       .add(Document.COLUMN_MIME_TYPE, mime)
       .add(Document.COLUMN_LAST_MODIFIED, file.lastModified())
       .add(Document.COLUMN_FLAGS, 0)
@@ -66,7 +66,7 @@ class ExtractionDocumentsProvider : DocumentsProvider() {
 
   override fun queryRoots(projection: Array<out String>?): Cursor = MatrixCursor(projection ?: roots).apply {
     newRow().add(Root.COLUMN_ROOT_ID, ROOT_ID).add(Root.COLUMN_DOCUMENT_ID, ROOT_ID)
-      .add(Root.COLUMN_TITLE, "Descompresor").add(Root.COLUMN_FLAGS, Root.FLAG_LOCAL_ONLY or Root.FLAG_SUPPORTS_IS_CHILD)
+      .add(Root.COLUMN_TITLE, "ZipCat").add(Root.COLUMN_FLAGS, Root.FLAG_LOCAL_ONLY or Root.FLAG_SUPPORTS_IS_CHILD)
   }
 
   override fun queryDocument(documentId: String, projection: Array<out String>?): Cursor =

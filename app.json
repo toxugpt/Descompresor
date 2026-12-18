@@ -1,6 +1,6 @@
 {
   "expo": {
-    "name": "Descompresor",
+    "name": "ZipCat",
     "slug": "Descompresor",
     "version": "1.0.0",
     "platforms": [
@@ -29,9 +29,11 @@
       [
         "expo-local-authentication",
         {
-          "faceIDPermission": "Permite a Descompresor usar Face ID para abrir tu bóveda privada."
+          "faceIDPermission": "Permite a ZipCat usar Face ID para abrir tu bóveda privada."
         }
-      ]
+      ],
+      "expo-router",
+      "expo-font"
     ],
     "android": {
       "package": "com.toxugptprompt.Descompresor"
@@ -45,7 +47,7 @@
         "UIBackgroundModes": [
           "processing"
         ],
-        "NSLocalNetworkUsageDescription": "Descompresor usa la red local para transferir archivos entre este iPhone y tu ordenador."
+        "NSLocalNetworkUsageDescription": "ZipCat usa la red local para transferir archivos entre este iPhone y tu ordenador."
       }
     },
     "extra": {
@@ -53,6 +55,9 @@
         "projectId": "6396760b-3684-4917-b4de-2bc86e9f0151"
       }
     },
-    "owner": "toxugptprompt"
+    "owner": "toxugptprompt",
+    "userInterfaceStyle": "automatic",
+    "icon": "./assets/zipcat-icon.png",
+    "scheme": "zipcat"
   }
 }

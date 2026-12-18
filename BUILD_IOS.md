@@ -31,7 +31,7 @@ La extracción RAR usa código nativo. Instala un development build de esta app 
    npx expo start --dev-client
    ```
 
-   Abre **Descompresor** en el iPhone y conéctalo al servidor. No abras Expo Go.
+   Abre **ZipCat** en el iPhone y conéctalo al servidor. No abras Expo Go.
 
 ## Probar sin servidor de desarrollo
 
@@ -48,7 +48,7 @@ Las instalaciones internas de iOS requieren una cuenta activa del Apple Develope
 ## IPA sin firma para pruebas personales
 
 En GitHub Actions, ejecuta manualmente **Build iOS IPA** en la rama que quieras probar. Cuando termine,
-descarga **Descompresor-iOS** y descomprime el artefacto para obtener `Descompresor.ipa`.
+descarga **ZipCat-iOS** y descomprime el artefacto para obtener `ZipCat.ipa`.
 
 Este IPA contiene el JavaScript de la versión Release. Antes de instalarlo en un iPhone con iOS estándar,
 fírmalo con tu método de pruebas y usa un perfil que incluya el dispositivo. Para obtener un instalador
